@@ -5,7 +5,6 @@ import {
   Download,
   Eye,
   FileText,
-  Filter,
   Plus,
   Search,
   Trash2,
@@ -14,13 +13,21 @@ import {
   MessageSquare,
   AlertTriangle,
   CheckCircle,
-  Clock,
   X,
   ArrowUpDown
 } from "lucide-react";
 import Link from "next/link";
-import { useEffect, useState } from "react";
+import React, { useCallback, useEffect, useState } from "react";
 import { apiFetch, getAuthToken } from "@/lib/api";
+
+interface ApiDocumentItem {
+  id: string;
+  filename: string;
+  file_type?: string;
+  created_at?: string;
+  file_size?: number | null;
+  upload_status: string;
+}
 
 interface DocItem {
   id: string;
@@ -52,19 +59,18 @@ export default function DocumentsPage() {
   const [feedback, setFeedback] = useState<{ type: "success" | "error"; message: string } | null>(null);
   const [authRequired, setAuthRequired] = useState(false);
 
-  const fetchDocs = async (isRefresh = false) => {
-    const token = getAuthToken();
-    if (!token) {
-      setLoading(false);
-      setAuthRequired(true);
-      return;
-    }
-
-    setAuthRequired(false);
+  const fetchDocs = useCallback(async (isRefresh = false) => {
     if (isRefresh) setRefreshing(true);
-    else setLoading(true);
 
     try {
+      const token = getAuthToken();
+      if (!token) {
+        setAuthRequired(true);
+        setDocuments([]);
+        return;
+      }
+
+      setAuthRequired(false);
       const res = await apiFetch("/api/v1/documents");
       if (res.status === 401) {
         setAuthRequired(true);
@@ -72,9 +78,9 @@ export default function DocumentsPage() {
         return;
       }
       if (res.ok) {
-        const data = await res.json();
+        const data: ApiDocumentItem[] = await res.json();
         if (Array.isArray(data)) {
-          const mapped: DocItem[] = data.map((d: any) => ({
+          const mapped: DocItem[] = data.map((d: ApiDocumentItem) => ({
             id: d.id,
             name: d.filename,
             type: (d.file_type || "pdf").toUpperCase(),
@@ -92,17 +98,27 @@ export default function DocumentsPage() {
           setDocuments(mapped);
         }
       }
-    } catch (err) {
+    } catch (err: unknown) {
       console.error("Failed to fetch documents:", err);
       setFeedback({ type: "error", message: "Failed to load documents list from server." });
     } finally {
       setLoading(false);
       setRefreshing(false);
     }
-  };
+  }, []);
 
   useEffect(() => {
-    fetchDocs();
+    let ignore = false;
+
+    const init = async () => {
+      // Defer to next tick to avoid synchronous cascading renders
+      await Promise.resolve();
+      if (!ignore) {
+        await fetchDocs();
+      }
+    };
+
+    void init();
 
     const handleAuthExpired = () => {
       setAuthRequired(true);
@@ -110,9 +126,10 @@ export default function DocumentsPage() {
     };
     window.addEventListener("lexiai:auth-expired", handleAuthExpired);
     return () => {
+      ignore = true;
       window.removeEventListener("lexiai:auth-expired", handleAuthExpired);
     };
-  }, []);
+  }, [fetchDocs]);
 
   const handleDelete = async (id: string, name: string) => {
     if (!confirm(`Are you sure you want to permanently delete "${name}" and its vector indices?`)) return;
@@ -127,9 +144,10 @@ export default function DocumentsPage() {
         const err = await res.json().catch(() => ({}));
         setFeedback({ type: "error", message: err.detail || "Failed to delete document." });
       }
-    } catch (err: any) {
+    } catch (err: unknown) {
       console.error("Error deleting doc:", err);
-      setFeedback({ type: "error", message: err.message || "Failed to delete document." });
+      const message = err instanceof Error ? err.message : "Failed to delete document.";
+      setFeedback({ type: "error", message });
     } finally {
       setDeletingId(null);
     }
@@ -151,9 +169,10 @@ export default function DocumentsPage() {
       a.click();
       a.remove();
       window.URL.revokeObjectURL(url);
-    } catch (err: any) {
+    } catch (err: unknown) {
       console.error("Download failed:", err);
-      setFeedback({ type: "error", message: err.message || "Failed to download document." });
+      const message = err instanceof Error ? err.message : "Failed to download document.";
+      setFeedback({ type: "error", message });
       setTimeout(() => setFeedback(null), 4000);
     } finally {
       setDownloadingId(null);
@@ -314,7 +333,7 @@ export default function DocumentsPage() {
               <ArrowUpDown className="w-3.5 h-3.5 text-gold" />
               <select
                 value={sortBy}
-                onChange={(e: any) => setSortBy(e.target.value)}
+                onChange={(e: React.ChangeEvent<HTMLSelectElement>) => setSortBy(e.target.value as "newest" | "oldest" | "name")}
                 className="bg-transparent text-ivory text-xs focus:outline-none cursor-pointer"
               >
                 <option value="newest" className="bg-charcoal text-ivory">Newest First</option>
