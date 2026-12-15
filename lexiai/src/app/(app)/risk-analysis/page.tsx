@@ -1,14 +1,32 @@
 "use client";
 
 import { motion } from "framer-motion";
-import { Activity, AlertOctagon, TrendingUp, ShieldAlert, CheckCircle, Loader2 } from "lucide-react";
+import { Activity, AlertOctagon, ShieldAlert, CheckCircle, Loader2 } from "lucide-react";
 import Link from "next/link";
 import { useEffect, useState } from "react";
 import { apiFetch, getAuthToken } from "@/lib/api";
 
+interface RiskArea {
+  title: string;
+  desc: string;
+  severity: "Critical" | "Warning" | "Standard";
+  color: string;
+  bg: string;
+}
+
+interface RiskSummaryData {
+  portfolio_risk_level: string;
+  average_risk_score: number;
+  total_documents: number;
+  critical_risk_count: number;
+  warning_risk_count: number;
+  risk_timeline: number[];
+  critical_risk_areas: RiskArea[];
+}
+
 export default function RiskAnalysisPage() {
   const [loading, setLoading] = useState(true);
-  const [riskData, setRiskData] = useState<any>({
+  const [riskData, setRiskData] = useState<RiskSummaryData>({
     portfolio_risk_level: "Moderate",
     average_risk_score: 76.0,
     total_documents: 0,
@@ -112,7 +130,7 @@ export default function RiskAnalysisPage() {
         </div>
       ) : (
         <div className="grid grid-cols-1 md:grid-cols-2 gap-6">
-          {riskData.critical_risk_areas.map((risk: any, i: number) => {
+          {riskData.critical_risk_areas.map((risk: RiskArea, i: number) => {
             const isCrit = risk.severity === "Critical";
             const Icon = isCrit ? ShieldAlert : risk.severity === "Warning" ? AlertOctagon : CheckCircle;
             return (

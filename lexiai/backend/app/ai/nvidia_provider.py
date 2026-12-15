@@ -340,18 +340,20 @@ def generate_grounded_answer(
         response = client.chat.completions.create(
             model=active_model,
             messages=messages,
-            temperature=0.2,
-            max_tokens=1024
+            temperature=0.1,
+            max_tokens=1536
         )
         msg = response.choices[0].message
         if msg:
             if msg.content and msg.content.strip():
-                clean = re.sub(r"<think>[\s\S]*?</think>", "", msg.content).strip()
+                clean = re.sub(r"<think>[\s\S]*?</think>", "", msg.content)
+                clean = re.sub(r"^<think>[\s\S]*$", "", clean).strip()
                 if clean:
                     return clean
             reasoning = getattr(msg, "reasoning_content", "") or ""
             if reasoning:
-                clean_reasoning = re.sub(r"<think>[\s\S]*?</think>", "", reasoning).strip()
+                clean_reasoning = re.sub(r"<think>[\s\S]*?</think>", "", reasoning)
+                clean_reasoning = re.sub(r"^<think>[\s\S]*$", "", clean_reasoning).strip()
                 if clean_reasoning:
                     return clean_reasoning
         return "Based on the available document evidence, there is insufficient information to answer this question."
@@ -372,10 +374,11 @@ def generate_grounded_answer(
 
 def generate_embeddings(
     texts: List[str],
-    model_name: Optional[str] = None
+    model_name: Optional[str] = None,
+    input_type: str = "passage"
 ) -> List[List[float]]:
     """
-    Generates text embeddings using NVIDIA NIM API (default: nvidia/nemotron-3-embed-1b).
+    Generates text embeddings using NVIDIA NIM API (default: nvidia/nemotron-3.5-embed-1b).
     Validates output dimensions and returns normalized vectors for vector retrieval.
     """
     if not texts:
@@ -383,14 +386,17 @@ def generate_embeddings(
 
     client = get_nvidia_client()
     active_model = model_name or settings.NVIDIA_EMBEDDING_MODEL
+    # Automatically upgrade deprecated EOL nemotron-3-embed-1b to active nemotron-3.5-embed-1b
+    if active_model == "nvidia/nemotron-3-embed-1b":
+        active_model = "nvidia/nemotron-3.5-embed-1b"
 
     logger.info(f"Generating embeddings for {len(texts)} snippets via NVIDIA model: {active_model}")
 
     def _call():
-        response = client.embeddings.create(
-            input=texts,
-            model=active_model
-        )
+        kwargs = {"input": texts, "model": active_model}
+        if any(k in active_model.lower() for k in ("nemotron", "nv-embed", "llama")):
+            kwargs["extra_body"] = {"input_type": input_type, "truncate": "END"}
+        response = client.embeddings.create(**kwargs)
         embeddings = [item.embedding for item in response.data]
         if len(embeddings) != len(texts):
             raise NvidiaAPIError(

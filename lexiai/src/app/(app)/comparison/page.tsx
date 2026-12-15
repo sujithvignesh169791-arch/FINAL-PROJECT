@@ -1,45 +1,42 @@
 "use client";
 
 import { motion } from "framer-motion";
-import { ArrowRightLeft, FileText, Check, X, Loader2, Download, Copy } from "lucide-react";
-import { useEffect, useState } from "react";
+import { ArrowRightLeft, FileText, Check, Loader2, Download } from "lucide-react";
+import { useEffect, useState, useCallback } from "react";
 import { apiFetch, getAuthToken } from "@/lib/api";
 
+interface DocOption {
+  id: string;
+  filename: string;
+  upload_status: string;
+  created_at?: string;
+}
+
+interface ComparisonResult {
+  similarity_score?: number;
+  executive_summary?: string;
+  key_differences?: Array<{
+    category: string;
+    description: string;
+    impact: string;
+  }>;
+  text_a_sample?: string;
+  text_b_sample?: string;
+  additions_count?: number;
+  deletions_count?: number;
+  modifications_count?: number;
+  alignment_summary?: string;
+}
+
 export default function ComparisonPage() {
-  const [documents, setDocuments] = useState<any[]>([]);
+  const [documents, setDocuments] = useState<DocOption[]>([]);
   const [docAId, setDocAId] = useState<string>("");
   const [docBId, setDocBId] = useState<string>("");
   const [loading, setLoading] = useState(false);
-  const [comparison, setComparison] = useState<any>(null);
+  const [comparison, setComparison] = useState<ComparisonResult | null>(null);
   const [exported, setExported] = useState(false);
 
-  useEffect(() => {
-    const fetchDocs = async () => {
-      const token = getAuthToken();
-      if (!token) return;
-
-      try {
-        const res = await apiFetch("/api/v1/documents");
-        if (res.ok) {
-          const docs = await res.json();
-          if (Array.isArray(docs) && docs.length > 0) {
-            setDocuments(docs);
-            const a = docs[0].id;
-            const b = docs.length > 1 ? docs[1].id : docs[0].id;
-            setDocAId(a);
-            setDocBId(b);
-            triggerCompare(a, b);
-          }
-        }
-      } catch (err) {
-        console.error("Failed to load documents for comparison:", err);
-      }
-    };
-
-    fetchDocs();
-  }, []);
-
-  const triggerCompare = async (aId: string, bId: string) => {
+  const triggerCompare = useCallback(async (aId: string, bId: string) => {
     if (!aId || !bId) return;
     setLoading(true);
     try {
@@ -48,7 +45,7 @@ export default function ComparisonPage() {
         body: JSON.stringify({ doc_a_id: aId, doc_b_id: bId })
       });
       if (res.ok) {
-        const data = await res.json();
+        const data: ComparisonResult = await res.json();
         setComparison(data);
       }
     } catch (err) {
@@ -56,7 +53,38 @@ export default function ComparisonPage() {
     } finally {
       setLoading(false);
     }
-  };
+  }, []);
+
+  useEffect(() => {
+    let ignore = false;
+
+    const fetchDocs = async () => {
+      const token = getAuthToken();
+      if (!token) return;
+
+      try {
+        const res = await apiFetch("/api/v1/documents");
+        if (res.ok) {
+          const docs: DocOption[] = await res.json();
+          if (!ignore && Array.isArray(docs) && docs.length > 0) {
+            setDocuments(docs);
+            const a = docs[0].id;
+            const b = docs.length > 1 ? docs[1].id : docs[0].id;
+            setDocAId(a);
+            setDocBId(b);
+            void triggerCompare(a, b);
+          }
+        }
+      } catch (err) {
+        console.error("Failed to load documents for comparison:", err);
+      }
+    };
+
+    void fetchDocs();
+    return () => {
+      ignore = true;
+    };
+  }, [triggerCompare]);
 
   const handleDocAChange = (id: string) => {
     setDocAId(id);

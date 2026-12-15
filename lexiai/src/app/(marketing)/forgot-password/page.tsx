@@ -1,7 +1,7 @@
 "use client";
 
 import { motion } from "framer-motion";
-import { ArrowLeft, Lock, Mail, Scale } from "lucide-react";
+import { ArrowLeft, Lock, Mail } from "lucide-react";
 import Link from "next/link";
 import { useState } from "react";
 
@@ -68,7 +68,7 @@ export default function ForgotPasswordPage() {
             className="text-center p-4 bg-white/5 border border-white/10 rounded-lg"
           >
             <p className="text-ivory font-medium mb-1">Check your inbox</p>
-            <p className="text-sm text-white/50">We've sent password reset instructions to {email}</p>
+            <p className="text-sm text-white/50">We&apos;ve sent password reset instructions to {email}</p>
           </motion.div>
         )}
 

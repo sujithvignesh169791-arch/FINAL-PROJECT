@@ -491,3 +491,58 @@ def ingest_initial_corpus_sample(
         "total_ingested": cuad_result["processed_count"] + cjpe_result["processed_count"],
         "total_skipped": cuad_result["skipped_count"] + cjpe_result["skipped_count"]
     }
+
+def seed_public_corpus_from_bundle(db: Session) -> int:
+    """
+    Seeds PublicCorpusDocument records from the lightweight compressed production bundle
+    (backend/data/public_corpus_seed.json.gz) when the database table is empty.
+    Safe and idempotent across server restarts and cloud deployments.
+    """
+    import gzip
+    from app.core.config import BACKEND_DIR
+
+    if db.query(PublicCorpusDocument).count() > 0:
+        return 0
+
+    seed_path = BACKEND_DIR / "data" / "public_corpus_seed.json.gz"
+    if not seed_path.exists():
+        logger.info("No bundled public corpus seed found at %s; skipping.", seed_path)
+        return 0
+
+    try:
+        with gzip.open(seed_path, "rt", encoding="utf-8") as f:
+            records = json.load(f)
+
+        inserted = 0
+        for rec in records:
+            if not rec.get("id") or not rec.get("title"):
+                continue
+            existing = db.query(PublicCorpusDocument).filter(PublicCorpusDocument.id == rec["id"]).first()
+            if existing:
+                continue
+            db_doc = PublicCorpusDocument(
+                id=rec["id"],
+                corpus_type=rec.get("corpus_type", "CUAD_CONTRACT"),
+                title=rec["title"],
+                source_filename=rec.get("source_filename", "document.txt"),
+                court_or_jurisdiction=rec.get("court_or_jurisdiction"),
+                year=rec.get("year"),
+                citation=rec.get("citation"),
+                parties=rec.get("parties"),
+                verdict_or_outcome=rec.get("verdict_or_outcome"),
+                summary=rec.get("summary"),
+                key_clauses=rec.get("key_clauses"),
+                extracted_text=rec.get("extracted_text"),
+                metadata_json=rec.get("metadata_json")
+            )
+            db.add(db_doc)
+            inserted += 1
+
+        if inserted > 0:
+            db.commit()
+            logger.info(f"Seeded {inserted} PublicCorpusDocument records from production bundle.")
+        return inserted
+    except Exception as e:
+        db.rollback()
+        logger.warning(f"Failed to seed public corpus from bundle: {e}")
+        return 0

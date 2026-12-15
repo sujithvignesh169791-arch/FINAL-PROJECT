@@ -4,7 +4,7 @@ import logging
 from pathlib import Path
 from typing import Dict, List, Optional, Any
 
-from app.core.config import settings
+from app.core.config import settings, BACKEND_DIR
 
 logger = logging.getLogger(__name__)
 
@@ -14,7 +14,9 @@ class HighCourtMetadataService:
     including court codes, benches, jurisdictions, and standard case type dropdowns.
     """
     def __init__(self, dataset_root: Optional[str] = None):
+        self._explicit_root = dataset_root is not None
         self.dataset_root = Path(dataset_root or settings.DATASET_ROOT_PATH)
+        self.bundled_dir = BACKEND_DIR / "data" / "high_courts"
         self._loaded = False
         self._courts: Dict[str, Dict[str, Any]] = {}
         self._benches: List[Dict[str, Any]] = []
@@ -26,6 +28,11 @@ class HighCourtMetadataService:
             path = self.dataset_root / candidate
             if path.exists():
                 return path
+        if not self._explicit_root:
+            for candidate in relative_candidates:
+                bundled_path = self.bundled_dir / Path(candidate).name
+                if bundled_path.exists():
+                    return bundled_path
         return None
 
     def load(self, force: bool = False) -> None:

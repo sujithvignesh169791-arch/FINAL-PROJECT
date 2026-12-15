@@ -14,7 +14,8 @@ export default function CaseStudies() {
       // Animate counters
       const counters = gsap.utils.toArray(".stat-counter");
       
-      counters.forEach((counter: any) => {
+      counters.forEach((el) => {
+        const counter = el as HTMLElement;
         const target = parseInt(counter.getAttribute("data-target") || "0", 10);
         
         gsap.to(counter, {

@@ -6,13 +6,21 @@ import Link from "next/link";
 import { useEffect, useState } from "react";
 import { apiFetch, getAuthToken } from "@/lib/api";
 
+interface RecentDoc {
+  id: string;
+  filename: string;
+  upload_status: string;
+  created_at: string;
+  file_type?: string;
+}
+
 export default function DashboardPage() {
   const [loading, setLoading] = useState(true);
   const [userName, setUserName] = useState("Counsel");
   const [docsCount, setDocsCount] = useState(0);
   const [activeCasesCount, setActiveCasesCount] = useState(0);
   const [riskAlertsCount, setRiskAlertsCount] = useState(0);
-  const [recentDocs, setRecentDocs] = useState<any[]>([]);
+  const [recentDocs, setRecentDocs] = useState<RecentDoc[]>([]);
 
   useEffect(() => {
     const loadDashboardData = async () => {
@@ -34,14 +42,14 @@ export default function DashboardPage() {
         // Fetch documents
         const docsRes = await apiFetch("/api/v1/documents");
         if (docsRes.ok) {
-          const docs = await docsRes.json();
+          const docs: RecentDoc[] = await docsRes.json();
           if (Array.isArray(docs)) {
-            const completed = docs.filter((d: any) => d.upload_status === "completed");
+            const completed = docs.filter((d: RecentDoc) => d.upload_status === "completed");
             setDocsCount(completed.length);
             setActiveCasesCount(docs.length);
 
             // Sort recent docs by created_at desc
-            const sorted = [...docs].sort((a: any, b: any) => 
+            const sorted = [...docs].sort((a: RecentDoc, b: RecentDoc) => 
               new Date(b.created_at).getTime() - new Date(a.created_at).getTime()
             );
             setRecentDocs(sorted.slice(0, 5));
@@ -55,7 +63,7 @@ export default function DashboardPage() {
           setRiskAlertsCount(riskData.critical_risk_count || 0);
         }
       } catch (err) {
-        console.error("Failed to load dashboard metrics:", err);
+        console.warn("Dashboard metrics unavailable:", err);
       } finally {
         setLoading(false);
       }
@@ -93,7 +101,7 @@ export default function DashboardPage() {
       <div>
         <h1 className="text-3xl font-serif font-semibold text-ivory mb-2">Dashboard</h1>
         <p className="text-white/50">
-          Welcome back, {userName}. Here's the live overview of your legal portfolio and database.
+          Welcome back, {userName}. Here&apos;s the live overview of your legal portfolio and database.
         </p>
       </div>
 

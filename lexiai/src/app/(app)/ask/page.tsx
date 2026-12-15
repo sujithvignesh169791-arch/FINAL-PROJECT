@@ -41,8 +41,9 @@ export default function AskPage() {
   const [input, setInput] = useState("");
   const [loading, setLoading] = useState(false);
   const [sessionId, setSessionId] = useState<string | null>(null);
-  const [documents, setDocuments] = useState<any[]>([]);
+  const [documents, setDocuments] = useState<Array<{ id: string; filename: string; file_type?: string; upload_status: string }>>([]);
   const [selectedDocId, setSelectedDocId] = useState<string>("all");
+  const [includePublicCorpus, setIncludePublicCorpus] = useState<boolean>(false);
   const [expandedSources, setExpandedSources] = useState<Record<number, boolean>>({});
   const [error, setError] = useState<string | null>(null);
 
@@ -56,7 +57,7 @@ export default function AskPage() {
     scrollToBottom();
   }, [messages, loading]);
 
-  // Load available documents for document-scoped search
+  // Load available documents and parse docId query param
   useEffect(() => {
     const fetchDocs = async () => {
       const token = getAuthToken();
@@ -68,6 +69,15 @@ export default function AskPage() {
           const data = await res.json();
           if (Array.isArray(data)) {
             setDocuments(data);
+            
+            // Check for docId in URL
+            if (typeof window !== "undefined") {
+              const params = new URLSearchParams(window.location.search);
+              const paramDocId = params.get("docId");
+              if (paramDocId && data.some((d) => d.id === paramDocId)) {
+                setSelectedDocId(paramDocId);
+              }
+            }
           }
         }
       } catch (err) {
@@ -77,6 +87,19 @@ export default function AskPage() {
 
     fetchDocs();
   }, []);
+
+  const handleDocChange = (docId: string) => {
+    setSelectedDocId(docId);
+    if (typeof window !== "undefined") {
+      const url = new URL(window.location.href);
+      if (docId && docId !== "all") {
+        url.searchParams.set("docId", docId);
+      } else {
+        url.searchParams.delete("docId");
+      }
+      window.history.replaceState({}, "", url.toString());
+    }
+  };
 
   const handleSend = async () => {
     const trimmed = input.trim();
@@ -104,8 +127,10 @@ export default function AskPage() {
         question: string;
         document_id?: string;
         session_id?: string;
+        include_public_corpus: boolean;
       } = {
-        question: trimmed
+        question: trimmed,
+        include_public_corpus: includePublicCorpus
       };
 
       if (selectedDocId && selectedDocId !== "all") {
@@ -139,14 +164,15 @@ export default function AskPage() {
           sources: data.sources || []
         }
       ]);
-    } catch (err: any) {
+    } catch (err: unknown) {
       console.error("Chat error:", err);
-      setError(err.message || "An error occurred while answering.");
+      const msg = err instanceof Error ? err.message : "An error occurred while answering.";
+      setError(msg);
       setMessages([
         ...newMessages,
         {
           role: "assistant",
-          content: `Error: ${err.message || "Failed to process query. Please verify document status and retry."}`
+          content: `Error: ${msg || "Failed to process query. Please verify document status and retry."}`
         }
       ]);
     } finally {
@@ -190,18 +216,32 @@ export default function AskPage() {
           </p>
         </div>
 
-        <div className="flex items-center gap-3">
+        <div className="flex flex-wrap items-center gap-3">
+          {/* Public Corpus Research Toggle */}
+          <button
+            onClick={() => setIncludePublicCorpus(prev => !prev)}
+            className={`flex items-center gap-1.5 px-3 py-1.5 rounded-lg border text-xs font-medium transition-colors ${
+              includePublicCorpus 
+                ? "bg-gold/20 text-gold border-gold/40 shadow-sm"
+                : "bg-white/5 text-white/50 border-white/10 hover:text-white/80"
+            }`}
+            title="Include verified Indian Supreme Court judgments & CUAD contracts in search"
+          >
+            <span className={`w-2 h-2 rounded-full ${includePublicCorpus ? "bg-gold" : "bg-white/30"}`} />
+            Public Research Corpus
+          </button>
+
           {/* Document Scope Selector */}
           <div className="flex items-center gap-2">
             <span className="text-xs text-white/50 uppercase tracking-wider hidden sm:inline">Scope:</span>
             <select
               value={selectedDocId}
-              onChange={(e) => setSelectedDocId(e.target.value)}
-              className="px-3 py-1.5 rounded-lg bg-charcoal/80 border border-white/10 text-ivory text-xs focus:outline-none focus:ring-1 focus:ring-gold"
+              onChange={(e) => handleDocChange(e.target.value)}
+              className="px-3 py-1.5 rounded-lg bg-charcoal/80 border border-white/10 text-ivory text-xs focus:outline-none focus:ring-1 focus:ring-gold max-w-[200px] truncate"
             >
               <option value="all">All Uploaded Documents</option>
               {documents.map((d) => (
-                <option key={d.id} value={d.id}>
+                <option key={d.id} value={d.id} className="bg-charcoal text-ivory">
                   {d.filename}
                 </option>
               ))}

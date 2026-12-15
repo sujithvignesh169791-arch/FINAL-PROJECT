@@ -1,8 +1,6 @@
 import os
 import pymupdf as fitz
 from docx import Document as DocxDocument
-import pytesseract
-from PIL import Image
 import json
 import logging
 from sqlalchemy.orm import Session
@@ -65,7 +63,9 @@ def extract_text_from_pdf(file_path: str):
             pix.save(img_path)
             
             try:
-                # Perform OCR
+                # Lazy import OCR dependencies so headless servers without Tesseract do not fail at import
+                import pytesseract
+                from PIL import Image
                 text = pytesseract.image_to_string(Image.open(img_path))
                 page_dict["text"] = text
                 full_text += text + "\n"

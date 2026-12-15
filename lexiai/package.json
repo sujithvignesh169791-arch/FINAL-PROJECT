@@ -3,9 +3,9 @@
   "version": "0.1.0",
   "private": true,
   "scripts": {
-    "dev": "concurrently \"next dev\" \"cd backend && .\\venv\\Scripts\\python.exe -m uvicorn app.main:app --reload --port 8000\"",
+    "dev": "concurrently -n frontend,backend -c cyan,yellow \"next dev\" \"cd backend && .\\venv\\Scripts\\python.exe -m uvicorn app.main:app --host 127.0.0.1 --port 8000 --reload --reload-dir app\"",
     "dev:frontend": "next dev",
-    "dev:backend": "cd backend && .\\venv\\Scripts\\python.exe -m uvicorn app.main:app --reload --port 8000",
+    "dev:backend": "cd backend && .\\venv\\Scripts\\python.exe -m uvicorn app.main:app --host 127.0.0.1 --port 8000 --reload --reload-dir app",
     "build": "next build",
     "start": "next start",
     "lint": "eslint"

@@ -6,13 +6,11 @@ import {
   CheckCircle,
   ChevronDown,
   FileSearch,
-  Filter,
   Loader2,
-  FileText,
   RefreshCw,
   ExternalLink
 } from "lucide-react";
-import { useState, useEffect, useRef } from "react";
+import { useState, useEffect, useRef, useCallback } from "react";
 import Link from "next/link";
 import { apiFetch, getAuthToken } from "@/lib/api";
 
@@ -34,6 +32,45 @@ interface AnalysisSection {
   items: AnalysisSectionItem[];
 }
 
+interface ExtractedEntities {
+  executive_summary?: string;
+  important_points?: string[];
+  parties?: string[];
+  organizations?: string[];
+  dates?: string[];
+  legal_acts?: string[];
+  legal_sections?: string[];
+  payment_terms?: string[];
+  penalties?: string[];
+  termination_conditions?: string[];
+  termination_terms?: string[];
+  liability_and_indemnity?: string[];
+  liability_terms?: string[];
+  confidentiality?: string[];
+  confidentiality_terms?: string[];
+  dispute_resolution?: string[];
+  jurisdiction?: string[];
+  obligations?: string[];
+  [key: string]: unknown;
+}
+
+interface AnalysisApiResponse {
+  id?: string;
+  document_id?: string;
+  summary?: string;
+  risk_score?: number;
+  clauses?: ClauseItem[];
+  extracted_entities?: ExtractedEntities;
+}
+
+interface DocumentMeta {
+  id: string;
+  filename: string;
+  file_type?: string;
+  upload_status: string;
+  created_at?: string;
+}
+
 export default function AnalysisPage() {
   const [expanded, setExpanded] = useState<number | null>(0);
   const [analysisResults, setAnalysisResults] = useState<AnalysisSection[]>([]);
@@ -46,192 +83,14 @@ export default function AnalysisPage() {
     standardCount: 0
   });
   const [loading, setLoading] = useState(true);
+  const [loadingStage, setLoadingStage] = useState<string>("Analyzing clauses, liabilities, and legal obligations with AI Engine...");
   const [error, setError] = useState<string | null>(null);
-  const [documents, setDocuments] = useState<any[]>([]);
+  const [documents, setDocuments] = useState<DocumentMeta[]>([]);
+  const docsRef = useRef<DocumentMeta[]>([]);
   const [selectedDocId, setSelectedDocId] = useState<string>("");
   const inFlightDocId = useRef<string | null>(null);
 
-  // Load document list and determine active document
-  useEffect(() => {
-    const handleAuthExpired = () => {
-      setError("Your session has expired. Please sign in again.");
-      setLoading(false);
-    };
-    window.addEventListener("lexiai:auth-expired", handleAuthExpired);
-
-    const init = async () => {
-      const token = getAuthToken();
-      if (!token) {
-        setLoading(false);
-        setError("Please sign in to view your analyzed documents.");
-        setSummaryData(prev => ({
-          ...prev,
-          summaryText: "Authentication required to load legal analyses."
-        }));
-        return;
-      }
-
-      try {
-        const docsRes = await apiFetch("/api/v1/documents");
-        if (docsRes.status === 401) {
-          throw new Error("Your session has expired. Please sign in again.");
-        }
-        if (!docsRes.ok) {
-          throw new Error("Failed to load documents list.");
-        }
-        const docs = await docsRes.json();
-        if (!Array.isArray(docs) || docs.length === 0) {
-          setLoading(false);
-          setDocuments([]);
-          setError("No documents found. Please upload a contract or legal document first.");
-          setSummaryData(prev => ({
-            ...prev,
-            summaryText: "No documents available for analysis."
-          }));
-          return;
-        }
-
-        setDocuments(docs);
-
-        // Default to newest document (index 0) or query param docId
-        let targetId = docs[0].id;
-        if (typeof window !== "undefined") {
-          const urlParams = new URLSearchParams(window.location.search);
-          const paramId = urlParams.get("docId");
-          if (paramId && docs.some(d => d.id === paramId)) {
-            targetId = paramId;
-          }
-        }
-
-        setSelectedDocId(targetId);
-        loadAnalysis(targetId, docs);
-      } catch (err: any) {
-        console.error("Initialization error:", err);
-        setLoading(false);
-        setError(err.message || "Failed to initialize document analysis.");
-      }
-    };
-
-    init();
-    return () => {
-      window.removeEventListener("lexiai:auth-expired", handleAuthExpired);
-    };
-  }, []);
-
-  const loadAnalysis = async (docId: string, currentDocs: any[] = documents, forceRetry: boolean = false) => {
-    if (!docId) return;
-    if (inFlightDocId.current === docId && !forceRetry) return;
-    inFlightDocId.current = docId;
-
-    setLoading(true);
-    setError(null);
-
-    const docObj = currentDocs.find(d => d.id === docId);
-    const docName = docObj ? docObj.filename : "Legal Document";
-
-    setSummaryData(prev => ({
-      ...prev,
-      docName,
-      summaryText: `Checking analysis status for ${docName}...`
-    }));
-
-    try {
-      // 1. If document upload extraction is still in progress, poll until ready
-      if (docObj && docObj.upload_status === "processing") {
-        setSummaryData(prev => ({
-          ...prev,
-          summaryText: `Extracting text from ${docName}...`
-        }));
-        
-        let attempts = 0;
-        let isDone = false;
-        while (attempts < 20 && !isDone) {
-          await new Promise(r => setTimeout(r, 1500));
-          attempts++;
-          try {
-            const jobRes = await apiFetch(`/api/v1/documents/jobs/${docId}`);
-            if (jobRes.ok) {
-              const jobData = await jobRes.json();
-              if (jobData.status === "completed") {
-                isDone = true;
-                break;
-              } else if (jobData.status === "failed") {
-                throw new Error(jobData.message || "Document text extraction failed.");
-              }
-            }
-          } catch (jobErr: any) {
-            if (jobErr.message && jobErr.message.includes("failed")) throw jobErr;
-          }
-        }
-      }
-
-      setSummaryData(prev => ({
-        ...prev,
-        summaryText: `Analyzing ${docName} with AI Engine...`
-      }));
-
-      // 2. Fetch analysis record
-      let analysisRes = await apiFetch(`/api/v1/documents/${docId}/analysis`);
-      let data: any = null;
-
-      if (analysisRes.ok) {
-        data = await analysisRes.json().catch(() => null);
-      }
-
-      // If backend reports analysis actively running in another thread (409 or 425), poll until ready
-      let pollCount = 0;
-      while ((analysisRes.status === 409 || analysisRes.status === 425) && pollCount < 10) {
-        setSummaryData(prev => ({
-          ...prev,
-          summaryText: `Analysis in progress for ${docName}... (checking status)`
-        }));
-        await new Promise(r => setTimeout(r, 1500));
-        pollCount++;
-        analysisRes = await apiFetch(`/api/v1/documents/${docId}/analysis`);
-        if (analysisRes.ok) {
-          data = await analysisRes.json().catch(() => null);
-          if (data && data.summary) break;
-        }
-      }
-
-      // If no analysis exists yet or summary is missing, trigger analyze endpoint once
-      if (!data || !data.summary) {
-        setSummaryData(prev => ({
-          ...prev,
-          summaryText: `Extracting clauses & risk profile for ${docName}...`
-        }));
-        const analyzeTrigger = await apiFetch(`/api/v1/documents/${docId}/analyze`, {
-          method: "POST"
-        });
-        if (!analyzeTrigger.ok) {
-          if (analyzeTrigger.status === 401) {
-            throw new Error("Your session has expired. Please sign in again.");
-          }
-          const errData = await analyzeTrigger.json().catch(() => ({}));
-          throw new Error(errData.detail || "Document analysis failed.");
-        }
-        data = await analyzeTrigger.json();
-      }
-
-      if (!data || !data.summary) {
-        throw new Error("Unable to retrieve complete legal analysis.");
-      }
-
-      parseAndSetAnalysis(data, docName);
-    } catch (err: any) {
-      console.error("Analysis load error:", err);
-      setError(err.message || "Could not complete legal analysis.");
-      setSummaryData(prev => ({
-        ...prev,
-        summaryText: "Analysis could not be generated."
-      }));
-    } finally {
-      inFlightDocId.current = null;
-      setLoading(false);
-    }
-  };
-
-  const parseAndSetAnalysis = (data: any, docName: string) => {
+  const parseAndSetAnalysis = useCallback((data: AnalysisApiResponse, docName: string) => {
     const sections: AnalysisSection[] = [];
     let crit = 0;
     let warn = 0;
@@ -261,14 +120,13 @@ export default function AnalysisPage() {
     // 2. Extracted Clauses
     if (Array.isArray(data.clauses) && data.clauses.length > 0) {
       const clauseItems: AnalysisSectionItem[] = data.clauses.map((c: ClauseItem) => {
-        const isCritical = /liability|indemnity|penalty|breach/i.test(c.clause_type || c.title);
-        const status = isCritical ? "Critical" : "Standard";
-        if (isCritical) crit++;
-        else std++;
-
-        const pageLabel = c.source_page ? ` [Page ${c.source_page}]` : "";
+        const isCritical = c.clause_type.toLowerCase().includes("liability") ||
+                           c.clause_type.toLowerCase().includes("indemnity") ||
+                           c.clause_type.toLowerCase().includes("termination");
+        const status: "Critical" | "Standard" = isCritical ? "Critical" : "Standard";
+        if (isCritical) crit++; else std++;
         return {
-          term: `${c.title || c.clause_type}${pageLabel}`,
+          term: c.title || c.clause_type,
           status,
           description: c.text
         };
@@ -276,14 +134,14 @@ export default function AnalysisPage() {
       sections.push({ category: "Extracted Legal Clauses", items: clauseItems });
     }
 
-    // 3. Parties, Entities & Jurisdiction
+    // 3. Parties, Jurisdiction & Key Dates
     const entityItems: AnalysisSectionItem[] = [];
     if (entities.parties?.length) {
-      entityItems.push({ term: "Named Parties", status: "Standard", description: entities.parties.join(", ") });
+      entityItems.push({ term: "Parties", status: "Standard", description: entities.parties.join(", ") });
       std++;
     }
     if (entities.organizations?.length) {
-      entityItems.push({ term: "Organizations", status: "Standard", description: entities.organizations.join(", ") });
+      entityItems.push({ term: "Organizations & Entities", status: "Standard", description: entities.organizations.join(", ") });
       std++;
     }
     if (entities.dates?.length) {
@@ -364,7 +222,224 @@ export default function AnalysisPage() {
       warningCount: warn,
       standardCount: std
     });
-  };
+  }, []);
+
+  const loadAnalysis = useCallback(async (docId: string, currentDocs?: DocumentMeta[], forceReanalyze: boolean = false) => {
+    if (!docId) return;
+    if (inFlightDocId.current === docId && !forceReanalyze) return;
+    inFlightDocId.current = docId;
+
+    setLoading(true);
+    setError(null);
+
+    const docList = currentDocs || docsRef.current;
+    const docObj = docList.find(d => d.id === docId);
+    const docName = docObj ? docObj.filename : "Legal Document";
+
+    setLoadingStage(`Analyzing clauses, liabilities, and legal obligations with AI Engine...`);
+    setSummaryData(prev => ({
+      ...prev,
+      docName,
+      summaryText: `Checking analysis status for ${docName}...`
+    }));
+
+    try {
+      // 1. If document upload extraction is still in progress, poll until ready
+      if (docObj && docObj.upload_status === "processing") {
+        setLoadingStage(`Extracting text from ${docName}...`);
+        setSummaryData(prev => ({
+          ...prev,
+          summaryText: `Extracting text from ${docName}...`
+        }));
+        
+        let attempts = 0;
+        let isDone = false;
+        while (attempts < 20 && !isDone) {
+          await new Promise(r => setTimeout(r, 1500));
+          attempts++;
+          try {
+            const jobRes = await apiFetch(`/api/v1/documents/jobs/${docId}`);
+            if (jobRes.ok) {
+              const jobData = await jobRes.json();
+              if (jobData.status === "completed") {
+                isDone = true;
+                break;
+              } else if (jobData.status === "failed") {
+                throw new Error(jobData.message || "Document text extraction failed.");
+              }
+            }
+          } catch (jobErr: unknown) {
+            const msg = jobErr instanceof Error ? jobErr.message : "";
+            if (msg.includes("failed")) throw jobErr;
+          }
+        }
+      }
+
+      let data: AnalysisApiResponse | null = null;
+
+      // If user explicitly requested Re-Analyze, bypass cache and call POST /analyze
+      if (forceReanalyze) {
+        setLoadingStage(`Re-analyzing clauses & risk profile for ${docName}...`);
+        setSummaryData(prev => ({
+          ...prev,
+          summaryText: `Re-analyzing ${docName} with AI Legal Intelligence...`
+        }));
+        const analyzeTrigger = await apiFetch(`/api/v1/documents/${docId}/analyze`, {
+          method: "POST"
+        });
+        if (!analyzeTrigger.ok) {
+          if (analyzeTrigger.status === 401) {
+            throw new Error("Your session has expired. Please sign in again.");
+          }
+          const errData = await analyzeTrigger.json().catch(() => ({}));
+          throw new Error(errData.detail || "Document analysis failed.");
+        }
+        data = await analyzeTrigger.json();
+      } else {
+        // 2. Fetch persisted analysis record
+        setLoadingStage(`Analyzing clauses, liabilities, and legal obligations with AI Engine...`);
+        setSummaryData(prev => ({
+          ...prev,
+          summaryText: `Analyzing ${docName} with AI Engine...`
+        }));
+
+        let analysisRes = await apiFetch(`/api/v1/documents/${docId}/analysis`);
+        if (analysisRes.ok) {
+          data = await analysisRes.json().catch(() => null);
+        }
+
+        // If backend reports analysis actively running in another thread (409 or 425), poll until ready
+        let pollCount = 0;
+        while ((analysisRes.status === 409 || analysisRes.status === 425) && pollCount < 10) {
+          setLoadingStage(`Analysis in progress for ${docName}... (checking status)`);
+          setSummaryData(prev => ({
+            ...prev,
+            summaryText: `Analysis in progress for ${docName}... (checking status)`
+          }));
+          await new Promise(r => setTimeout(r, 1500));
+          pollCount++;
+          analysisRes = await apiFetch(`/api/v1/documents/${docId}/analysis`);
+          if (analysisRes.ok) {
+            data = await analysisRes.json().catch(() => null);
+            if (data && data.summary) break;
+          }
+        }
+
+        // If no analysis exists yet or summary is missing, trigger analyze endpoint
+        if (!data || !data.summary) {
+          setLoadingStage(`Extracting clauses & risk profile for ${docName}...`);
+          setSummaryData(prev => ({
+            ...prev,
+            summaryText: `Extracting clauses & risk profile for ${docName}...`
+          }));
+          const analyzeTrigger = await apiFetch(`/api/v1/documents/${docId}/analyze`, {
+            method: "POST"
+          });
+          if (!analyzeTrigger.ok) {
+            if (analyzeTrigger.status === 401) {
+              throw new Error("Your session has expired. Please sign in again.");
+            }
+            const errData = await analyzeTrigger.json().catch(() => ({}));
+            throw new Error(errData.detail || "Document analysis failed.");
+          }
+          data = await analyzeTrigger.json();
+        }
+      }
+
+      if (!data || !data.summary) {
+        throw new Error("Unable to retrieve complete legal analysis.");
+      }
+
+      parseAndSetAnalysis(data, docName);
+    } catch (err: unknown) {
+      console.error("Analysis load error:", err);
+      const errMsg = err instanceof Error ? err.message : "Could not complete legal analysis.";
+      setError(errMsg);
+      setSummaryData(prev => ({
+        ...prev,
+        summaryText: "Analysis could not be generated."
+      }));
+    } finally {
+      inFlightDocId.current = null;
+      setLoading(false);
+    }
+  }, [parseAndSetAnalysis]);
+
+  // Load document list once on mount and determine active document
+  useEffect(() => {
+    let ignore = false;
+
+    const handleAuthExpired = () => {
+      setError("Your session has expired. Please sign in again.");
+      setLoading(false);
+    };
+    window.addEventListener("lexiai:auth-expired", handleAuthExpired);
+
+    const init = async () => {
+      const token = getAuthToken();
+      if (!token) {
+        setLoading(false);
+        setError("Please sign in to view your analyzed documents.");
+        setSummaryData(prev => ({
+          ...prev,
+          summaryText: "Authentication required to load legal analyses."
+        }));
+        return;
+      }
+
+      try {
+        const docsRes = await apiFetch("/api/v1/documents");
+        if (docsRes.status === 401) {
+          throw new Error("Your session has expired. Please sign in again.");
+        }
+        if (!docsRes.ok) {
+          throw new Error("Failed to load documents list.");
+        }
+        const docs: DocumentMeta[] = await docsRes.json();
+        if (!Array.isArray(docs) || docs.length === 0) {
+          if (ignore) return;
+          setLoading(false);
+          setDocuments([]);
+          docsRef.current = [];
+          setError("No documents found. Please upload a contract or legal document first.");
+          setSummaryData(prev => ({
+            ...prev,
+            summaryText: "No documents available for analysis."
+          }));
+          return;
+        }
+
+        if (ignore) return;
+        docsRef.current = docs;
+        setDocuments(docs);
+
+        // Default to newest document (index 0) or query param docId
+        let targetId = docs[0].id;
+        if (typeof window !== "undefined") {
+          const urlParams = new URLSearchParams(window.location.search);
+          const paramId = urlParams.get("docId");
+          if (paramId && docs.some(d => d.id === paramId)) {
+            targetId = paramId;
+          }
+        }
+
+        setSelectedDocId(targetId);
+        await loadAnalysis(targetId, docs, false);
+      } catch (err: unknown) {
+        if (ignore) return;
+        console.error("Initialization error:", err);
+        setLoading(false);
+        const errMsg = err instanceof Error ? err.message : "Failed to initialize document analysis.";
+        setError(errMsg);
+      }
+    };
+
+    void init();
+    return () => {
+      ignore = true;
+      window.removeEventListener("lexiai:auth-expired", handleAuthExpired);
+    };
+  }, [loadAnalysis]);
 
   const handleDocumentChange = (docId: string) => {
     setSelectedDocId(docId);
@@ -373,7 +448,12 @@ export default function AnalysisPage() {
       url.searchParams.set("docId", docId);
       window.history.replaceState({}, "", url.toString());
     }
-    loadAnalysis(docId, documents);
+    void loadAnalysis(docId, docsRef.current, false);
+  };
+
+  const handleReanalyze = () => {
+    if (!selectedDocId) return;
+    void loadAnalysis(selectedDocId, docsRef.current, true);
   };
 
   return (
@@ -393,7 +473,7 @@ export default function AnalysisPage() {
               className="px-3 py-2 rounded-lg bg-charcoal/80 border border-white/10 text-ivory text-sm focus:outline-none focus:ring-1 focus:ring-gold max-w-[280px] truncate"
             >
               {documents.map((d) => {
-                const dateStr = d.created_at ? new Date(d.created_at).toLocaleDateString(undefined, { month: "short", day: "numeric" }) : "";
+                const dateStr = d.created_at ? new Date(d.created_at).toLocaleDateString("en-US", { month: "short", day: "numeric" }) : "";
                 const label = dateStr ? `${d.filename} (${dateStr})` : d.filename;
                 return (
                   <option key={d.id} value={d.id} className="bg-charcoal text-ivory">
@@ -405,19 +485,21 @@ export default function AnalysisPage() {
           )}
 
           <button
-            onClick={() => selectedDocId && loadAnalysis(selectedDocId)}
+            onClick={handleReanalyze}
             disabled={loading || !selectedDocId}
-            className="flex items-center gap-2 px-4 py-2 rounded-lg bg-white/5 border border-white/10 hover:bg-white/10 transition-colors text-sm font-medium text-ivory disabled:opacity-50"
+            className="flex items-center gap-2 px-4 py-2 rounded-lg bg-white/5 border border-white/10 hover:bg-white/10 transition-colors text-sm font-medium text-ivory disabled:opacity-50 cursor-pointer"
+            title="Re-run legal analysis engine"
           >
-            <RefreshCw className={`w-4 h-4 ${loading ? "animate-spin" : ""}`} />
+            <RefreshCw className={`w-4 h-4 ${loading ? "animate-spin text-gold" : ""}`} />
             Re-Analyze
           </button>
 
-          <Link href={selectedDocId ? `/ask?docId=${selectedDocId}` : "/ask"}>
-            <button className="flex items-center gap-2 px-4 py-2 rounded-lg bg-gold text-charcoal border border-gold hover:bg-gold/90 transition-colors text-sm font-semibold">
-              Ask Document
-              <ExternalLink className="w-3.5 h-3.5" />
-            </button>
+          <Link 
+            href={selectedDocId ? `/ask?docId=${selectedDocId}` : "/ask"}
+            className="flex items-center gap-2 px-4 py-2 rounded-lg bg-gold text-charcoal border border-gold hover:bg-gold/90 transition-colors text-sm font-semibold"
+          >
+            Ask Document
+            <ExternalLink className="w-3.5 h-3.5" />
           </Link>
         </div>
       </div>
@@ -430,8 +512,8 @@ export default function AnalysisPage() {
           </div>
           <div className="flex items-center gap-3">
             <button
-              onClick={() => selectedDocId && loadAnalysis(selectedDocId, documents, true)}
-              className="text-xs font-semibold px-3 py-1.5 rounded-lg bg-white/10 hover:bg-white/20 text-ivory transition-colors flex items-center gap-1.5"
+              onClick={() => selectedDocId && void loadAnalysis(selectedDocId, docsRef.current, true)}
+              className="text-xs font-semibold px-3 py-1.5 rounded-lg bg-white/10 hover:bg-white/20 text-ivory transition-colors flex items-center gap-1.5 cursor-pointer"
             >
               <RefreshCw className="w-3.5 h-3.5" />
               Retry
@@ -452,14 +534,14 @@ export default function AnalysisPage() {
       {loading && (
         <div className="p-12 glass rounded-xl border border-white/5 flex flex-col items-center justify-center space-y-4">
           <Loader2 className="w-8 h-8 text-gold animate-spin" />
-          <p className="text-sm text-white/80 font-medium">
-            {summaryData.summaryText || "Analyzing clauses, liabilities, and legal obligations with AI Engine..."}
+          <p className="text-sm text-white/80 font-medium text-center">
+            {loadingStage}
           </p>
-          <p className="text-xs text-white/40">Synthesizing risk profile, contractual terms, and statutory references...</p>
+          <p className="text-xs text-white/40 text-center">Synthesizing risk profile, contractual terms, and statutory references...</p>
         </div>
       )}
 
-      {!loading && (
+      {!loading && !error && (
         <div className="grid grid-cols-1 md:grid-cols-4 gap-6">
           {/* Left Column: Summary Card */}
           <div className="md:col-span-1 space-y-4">
@@ -492,7 +574,7 @@ export default function AnalysisPage() {
 
               <div className="mt-6 pt-4 border-t border-white/5">
                 <span className="text-[11px] text-white/40 block leading-relaxed">
-                  Generated via Gemini AI structured analysis. Always verify important legal citations with counsel.
+                  Generated via AI structured analysis. Always verify important legal citations with counsel.
                 </span>
               </div>
             </div>
@@ -504,7 +586,7 @@ export default function AnalysisPage() {
               <div key={idx} className="glass rounded-xl border border-white/5 bg-white/5 overflow-hidden">
                 <button
                   onClick={() => setExpanded(expanded === idx ? null : idx)}
-                  className="w-full px-6 py-4 flex items-center justify-between bg-white/5 hover:bg-white/10 transition-colors"
+                  className="w-full px-6 py-4 flex items-center justify-between bg-white/5 hover:bg-white/10 transition-colors cursor-pointer"
                 >
                   <div className="flex items-center gap-3">
                     <FileSearch className="w-5 h-5 text-gold" />

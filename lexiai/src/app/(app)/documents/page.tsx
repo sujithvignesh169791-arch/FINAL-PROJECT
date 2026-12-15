@@ -85,7 +85,7 @@ export default function DocumentsPage() {
             name: d.filename,
             type: (d.file_type || "pdf").toUpperCase(),
             rawDate: d.created_at || "",
-            date: d.created_at ? new Date(d.created_at).toLocaleDateString(undefined, {
+            date: d.created_at ? new Date(d.created_at).toLocaleDateString("en-US", {
               year: "numeric",
               month: "short",
               day: "numeric"
@@ -111,7 +111,6 @@ export default function DocumentsPage() {
     let ignore = false;
 
     const init = async () => {
-      // Defer to next tick to avoid synchronous cascading renders
       await Promise.resolve();
       if (!ignore) {
         await fetchDocs();
@@ -131,8 +130,22 @@ export default function DocumentsPage() {
     };
   }, [fetchDocs]);
 
+  // Automatically poll every 3.5s while any document is actively processing
+  useEffect(() => {
+    const hasProcessing = documents.some(d => d.status === "Processing");
+    if (!hasProcessing) return;
+
+    const interval = setInterval(() => {
+      void fetchDocs(false);
+    }, 3500);
+
+    return () => clearInterval(interval);
+  }, [documents, fetchDocs]);
+
   const handleDelete = async (id: string, name: string) => {
-    if (!confirm(`Are you sure you want to permanently delete "${name}" and its vector indices?`)) return;
+    if (typeof window !== "undefined" && !window.confirm(`Are you sure you want to permanently delete "${name}" and its vector indices?`)) {
+      return;
+    }
     setDeletingId(id);
     try {
       const res = await apiFetch(`/api/v1/documents/${id}`, { method: "DELETE" });
@@ -222,17 +235,18 @@ export default function DocumentsPage() {
           <button
             onClick={() => fetchDocs(true)}
             disabled={refreshing || loading}
-            className="flex items-center gap-2 px-3.5 py-2 rounded-lg bg-white/5 border border-white/10 hover:bg-white/10 transition-colors text-sm font-medium text-ivory disabled:opacity-50"
+            className="flex items-center gap-2 px-3.5 py-2 rounded-lg bg-white/5 border border-white/10 hover:bg-white/10 transition-colors text-sm font-medium text-ivory disabled:opacity-50 cursor-pointer"
             title="Refresh documents list"
           >
             <RefreshCw className={`w-4 h-4 ${refreshing ? "animate-spin text-gold" : ""}`} />
             Refresh
           </button>
-          <Link href="/upload">
-            <button className="flex items-center gap-2 px-4 py-2 rounded-lg bg-gold text-charcoal border border-gold hover:bg-gold/90 transition-colors text-sm font-semibold shadow-lg shadow-gold/10">
-              <Plus className="w-4 h-4" />
-              Upload Document
-            </button>
+          <Link 
+            href="/upload"
+            className="flex items-center gap-2 px-4 py-2 rounded-lg bg-gold text-charcoal border border-gold hover:bg-gold/90 transition-colors text-sm font-semibold shadow-lg shadow-gold/10"
+          >
+            <Plus className="w-4 h-4" />
+            Upload Document
           </Link>
         </div>
       </div>
@@ -276,12 +290,16 @@ export default function DocumentsPage() {
               placeholder="Search by filename or type (e.g. PDF, agreement)..." 
               value={searchTerm}
               onChange={(e) => setSearchTerm(e.target.value)}
+              onKeyDown={(e) => {
+                if (e.key === "Escape") setSearchTerm("");
+              }}
               className="w-full bg-charcoal/50 border border-white/10 rounded-lg py-2 pl-9 pr-9 text-sm placeholder:text-white/30 focus:outline-none focus:ring-1 focus:ring-gold/50 transition-all text-ivory"
             />
             {searchTerm && (
               <button 
                 onClick={() => setSearchTerm("")}
                 className="absolute right-3 top-1/2 -translate-y-1/2 text-white/30 hover:text-white/70"
+                title="Clear search"
               >
                 <X className="w-3.5 h-3.5" />
               </button>
@@ -362,11 +380,12 @@ export default function DocumentsPage() {
                   Upload contracts, litigation briefs, or legal instruments to initiate AI extraction and grounded Q&A.
                 </p>
               </div>
-              <Link href="/upload">
-                <button className="flex items-center gap-2 px-4 py-2 rounded-lg bg-gold text-charcoal border border-gold hover:bg-gold/90 transition-colors text-sm font-semibold">
-                  <Plus className="w-4 h-4" />
-                  Upload Your First Document
-                </button>
+              <Link 
+                href="/upload"
+                className="flex items-center gap-2 px-4 py-2 rounded-lg bg-gold text-charcoal border border-gold hover:bg-gold/90 transition-colors text-sm font-semibold"
+              >
+                <Plus className="w-4 h-4" />
+                Upload Your First Document
               </Link>
             </div>
           ) : filtered.length === 0 ? (
@@ -374,7 +393,7 @@ export default function DocumentsPage() {
               <p>No documents match your current search or status filter.</p>
               <button
                 onClick={() => { setSearchTerm(""); setStatusFilter("all"); }}
-                className="text-xs text-gold underline hover:text-gold/80"
+                className="text-xs text-gold underline hover:text-gold/80 cursor-pointer"
               >
                 Clear Filters
               </button>
@@ -454,30 +473,28 @@ export default function DocumentsPage() {
                     <td className="py-4 px-6 text-right">
                       <div className="flex items-center justify-end gap-1.5">
                         {/* View Analysis */}
-                        <Link href={`/analysis?docId=${doc.id}`}>
-                          <button 
-                            className="p-2 rounded-lg hover:bg-white/10 text-white/60 hover:text-gold transition-colors" 
-                            title="View Legal Analysis"
-                          >
-                            <Eye className="w-4 h-4" />
-                          </button>
+                        <Link 
+                          href={`/analysis?docId=${doc.id}`}
+                          className="p-2 rounded-lg hover:bg-white/10 text-white/60 hover:text-gold transition-colors inline-flex items-center justify-center"
+                          title="View Legal Analysis"
+                        >
+                          <Eye className="w-4 h-4" />
                         </Link>
 
                         {/* Ask AI Chat */}
-                        <Link href={`/ask?docId=${doc.id}`}>
-                          <button 
-                            className="p-2 rounded-lg hover:bg-white/10 text-white/60 hover:text-cyan-400 transition-colors" 
-                            title="Ask Document (RAG AI)"
-                          >
-                            <MessageSquare className="w-4 h-4" />
-                          </button>
+                        <Link 
+                          href={`/ask?docId=${doc.id}`}
+                          className="p-2 rounded-lg hover:bg-white/10 text-white/60 hover:text-cyan-400 transition-colors inline-flex items-center justify-center"
+                          title="Ask Document (RAG AI)"
+                        >
+                          <MessageSquare className="w-4 h-4" />
                         </Link>
 
                         {/* Download Original File */}
                         <button
                           onClick={() => handleDownload(doc.id, doc.name)}
                           disabled={downloadingId === doc.id}
-                          className="p-2 rounded-lg hover:bg-white/10 text-white/60 hover:text-ivory transition-colors disabled:opacity-50"
+                          className="p-2 rounded-lg hover:bg-white/10 text-white/60 hover:text-ivory transition-colors disabled:opacity-50 cursor-pointer"
                           title="Download Original File"
                         >
                           {downloadingId === doc.id ? (
@@ -491,7 +508,7 @@ export default function DocumentsPage() {
                         <button 
                           onClick={() => handleDelete(doc.id, doc.name)}
                           disabled={deletingId === doc.id}
-                          className="p-2 rounded-lg hover:bg-burgundy/20 text-white/50 hover:text-burgundy transition-colors disabled:opacity-50" 
+                          className="p-2 rounded-lg hover:bg-burgundy/20 text-white/50 hover:text-burgundy transition-colors disabled:opacity-50 cursor-pointer" 
                           title="Delete from Database"
                         >
                           {deletingId === doc.id ? (

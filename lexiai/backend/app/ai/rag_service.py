@@ -35,9 +35,10 @@ def get_ai_provider():
 
 def generate_embeddings(
     texts: List[str],
-    model_name: Optional[str] = None
+    model_name: Optional[str] = None,
+    input_type: str = "passage"
 ) -> List[List[float]]:
-    return get_ai_provider().generate_embeddings(texts, model_name=model_name)
+    return get_ai_provider().generate_embeddings(texts, model_name=model_name, input_type=input_type)
 
 def generate_grounded_answer(
     question: str,
@@ -232,33 +233,18 @@ def chunk_document_text(
 
 def has_indexed_chunks(document_id: str, dimension: Optional[int] = None) -> bool:
     """
-    Checks if chunks for this user document are already stored in ChromaDB.
-    If dimension is specified, checks that specific dimension's collection.
+    Checks if chunks for this user document are already stored in the active ChromaDB collection.
+    Uses the explicit dimension, last observed embedding dimension, or provider default.
     """
     try:
         client = get_chroma_client()
-        provider_name = (settings.AI_PROVIDER or "auto").strip().lower()
-
-        if dimension:
-            coll_name = get_user_collection_name(dimension)
-            try:
-                c = client.get_collection(coll_name)
-                res = c.get(where={"document_id": document_id}, limit=1)
-                return bool(res and res.get("ids") and len(res["ids"]) > 0)
-            except Exception:
-                return False
-
-        for coll_meta in client.list_collections():
-            if coll_meta.name.startswith(f"{settings.USER_DOCUMENTS_COLLECTION_PREFIX}_{provider_name}") or \
-               coll_meta.name == f"lexiai_documents_{provider_name}":
-                try:
-                    c = client.get_collection(coll_meta.name)
-                    res = c.get(where={"document_id": document_id}, limit=1)
-                    if res and res.get("ids") and len(res["ids"]) > 0:
-                        return True
-                except Exception:
-                    pass
-        return False
+        coll_name = get_user_collection_name(dimension)
+        try:
+            c = client.get_collection(coll_name)
+            res = c.get(where={"document_id": document_id}, limit=1)
+            return bool(res and res.get("ids") and len(res["ids"]) > 0)
+        except Exception:
+            return False
     except Exception as e:
         logger.warning(f"Error checking indexed chunks for doc {document_id}: {e}")
         return False
@@ -315,7 +301,7 @@ def index_document_chunks(
         return 0
 
     texts = [c["text"] for c in chunks]
-    embeddings = generate_embeddings(texts)
+    embeddings = generate_embeddings(texts, input_type="passage")
     if not embeddings or not embeddings[0]:
         logger.warning(f"Empty embeddings generated for document {document_id}")
         return 0
@@ -346,6 +332,44 @@ def index_document_chunks(
     logger.info(f"Successfully indexed {len(chunks)} chunks in '{coll.name}' for document '{filename}' ({document_id})")
     return len(chunks)
 
+def compute_hybrid_relevance_score(
+    excerpt: str,
+    query: str,
+    vector_score: Optional[float],
+    source_name: str = ""
+) -> float:
+    """
+    Computes a hybrid relevance score combining dense vector similarity with
+    keyword, filename/title, and statutory token matching.
+    """
+    v_score = vector_score if vector_score is not None else 0.5
+    stopwords = {"the", "and", "for", "with", "that", "this", "what", "when", "where", "which", "are", "was", "were", "from", "about", "does", "have", "has", "into", "under", "explain", "summary", "summarize", "tell"}
+    tokens = [t.lower() for t in re.findall(r"\b[A-Za-z0-9_-]{3,}\b", query) if t.lower() not in stopwords]
+    if not tokens:
+        return v_score
+
+    text_lower = excerpt.lower()
+    matches = sum(1 for t in tokens if t in text_lower)
+    lexical_ratio = matches / len(tokens)
+
+    # Boost if query mentions words from the document filename or case title
+    title_boost = 0.0
+    if source_name:
+        source_lower = source_name.lower()
+        title_hits = sum(1 for t in tokens if t in source_lower)
+        if title_hits > 0:
+            title_boost = min(0.18, 0.08 * title_hits)
+
+    # Statutory section boost (e.g. "Section 14", "Section 138")
+    sec_matches = re.findall(r"\b(?:section|sec\.|s\.)\s*(\d+[A-Za-z]?)\b", query, re.I)
+    statute_boost = 0.0
+    for s in sec_matches:
+        if s.lower() in text_lower:
+            statute_boost += 0.15
+
+    combined = (0.7 * v_score) + (0.3 * lexical_ratio) + statute_boost + title_boost
+    return round(min(0.99, max(0.01, combined)), 4)
+
 def retrieve_relevant_chunks(
     user_id: str,
     query: str,
@@ -356,11 +380,12 @@ def retrieve_relevant_chunks(
     Searches ChromaDB for relevant chunks matching the query embedding.
     Enforces authorization: only returns chunks belonging to user_id.
     If document_id is provided, restricts search to that document.
+    Employs hybrid reranking (dense vector similarity + lexical/statutory token matching).
     """
     global _last_used_user_dim
     k = top_k or settings.TOP_K_CHUNKS
 
-    query_embeddings = generate_embeddings([query])
+    query_embeddings = generate_embeddings([query], input_type="query")
     if not query_embeddings or not query_embeddings[0]:
         return []
 
@@ -378,10 +403,11 @@ def retrieve_relevant_chunks(
         filter_criteria = {"user_id": user_id}
 
     coll = get_document_collection(dimension=dim)
+    candidate_k = min(max(k * 2, 6), 25)
     try:
         res = coll.query(
             query_embeddings=query_embeddings,
-            n_results=k,
+            n_results=candidate_k,
             where=filter_criteria
         )
     except Exception as e:
@@ -397,18 +423,22 @@ def retrieve_relevant_chunks(
         for i, doc_text in enumerate(docs):
             meta = metas[i] if i < len(metas) else {}
             dist = distances[i] if i < len(distances) else None
-            score = round(1.0 - dist, 4) if dist is not None else None
+            raw_score = round(1.0 - dist, 4) if dist is not None else 0.5
+            doc_name = meta.get("filename", "Document")
+            hybrid_score = compute_hybrid_relevance_score(doc_text, query, raw_score, source_name=doc_name)
 
             chunks.append({
                 "document_id": meta.get("document_id", ""),
-                "document_name": meta.get("filename", "Document"),
+                "document_name": doc_name,
                 "page_number": meta.get("page_number", 1),
                 "chunk_index": meta.get("chunk_index", 0),
                 "excerpt": doc_text,
-                "score": score
+                "score": hybrid_score
             })
 
-    return chunks
+    # Sort candidates by hybrid relevance score descending and take top_k
+    chunks.sort(key=lambda c: c.get("score") or 0.0, reverse=True)
+    return chunks[:k]
 
 # ==========================================
 # PUBLIC RESEARCH CORPUS INGESTION & SEARCH
@@ -471,7 +501,7 @@ def index_public_corpus_chunks(
     selected_chunks = chunks[:15]
     texts = [c["text"] for c in selected_chunks]
 
-    embeddings = generate_embeddings(texts)
+    embeddings = generate_embeddings(texts, input_type="passage")
     if not embeddings or not embeddings[0]:
         return 0
 
@@ -505,6 +535,88 @@ def index_public_corpus_chunks(
     logger.info(f"Successfully indexed {len(selected_chunks)} public chunks for '{title}' into '{coll.name}'")
     return len(selected_chunks)
 
+def _ensure_public_corpus_indexed(db: Optional[Session] = None, max_docs: int = 16) -> None:
+    """
+    Lazily indexes PublicCorpusDocument records into ChromaDB if the public vector
+    collection is empty (e.g. after an ephemeral container restart on free-tier hosting).
+    """
+    try:
+        coll = get_public_corpus_collection()
+        if coll.count() > 0:
+            return
+    except Exception:
+        return
+
+    from app.db.session import SessionLocal
+    from app.models.corpus import PublicCorpusDocument
+
+    own_db = db is None
+    session = db or SessionLocal()
+    try:
+        docs = session.query(PublicCorpusDocument).limit(max_docs).all()
+        for doc in docs:
+            if doc.extracted_text:
+                try:
+                    index_public_corpus_chunks(
+                        corpus_id=doc.id,
+                        corpus_type=doc.corpus_type,
+                        title=doc.title,
+                        filename=doc.source_filename,
+                        court=doc.court_or_jurisdiction or "",
+                        year=doc.year or "",
+                        citation=doc.citation or "",
+                        full_text=doc.extracted_text[:8000],
+                        verdict=doc.verdict_or_outcome
+                    )
+                except Exception as e:
+                    logger.warning(f"Lazy public corpus index stopped for {doc.id}: {e}")
+                    break
+    finally:
+        if own_db:
+            session.close()
+
+def _public_corpus_lexical_fallback(
+    query: str,
+    corpus_type: Optional[str] = None,
+    top_k: int = 4
+) -> List[Dict[str, Any]]:
+    """SQLite lexical fallback for public corpus search if vector embeddings fail."""
+    from app.db.session import SessionLocal
+    from app.models.corpus import PublicCorpusDocument
+
+    session = SessionLocal()
+    try:
+        q = session.query(PublicCorpusDocument)
+        if corpus_type:
+            q = q.filter(PublicCorpusDocument.corpus_type == corpus_type)
+        docs = q.all()
+        scored: List[Dict[str, Any]] = []
+        for doc in docs:
+            text_body = (doc.extracted_text or doc.summary or "").strip()
+            if not text_body:
+                continue
+            snippet = text_body[:1000]
+            score = compute_hybrid_relevance_score(
+                snippet, query, vector_score=0.45, source_name=f"{doc.title} {doc.source_filename}"
+            )
+            scored.append({
+                "corpus_id": doc.id,
+                "corpus_type": doc.corpus_type,
+                "title": doc.title,
+                "filename": doc.source_filename,
+                "court": doc.court_or_jurisdiction or "",
+                "year": doc.year or "",
+                "citation": doc.citation or "",
+                "verdict": doc.verdict_or_outcome or "",
+                "chunk_index": 0,
+                "excerpt": snippet,
+                "score": score
+            })
+        scored.sort(key=lambda c: c.get("score") or 0.0, reverse=True)
+        return scored[:top_k]
+    finally:
+        session.close()
+
 def retrieve_public_corpus_chunks(
     query: str,
     corpus_type: Optional[str] = None,
@@ -512,21 +624,28 @@ def retrieve_public_corpus_chunks(
 ) -> List[Dict[str, Any]]:
     """
     Retrieves relevant public research chunks (CUAD commercial contracts or Supreme Court judgments)
-    matching the query embedding from the separate public collection.
+    matching the query embedding from the separate public collection using hybrid ranking.
+    Falls back to SQLite lexical ranking if embedding service is unavailable.
     """
     global _last_used_corpus_dim
 
-    query_embeddings = generate_embeddings([query])
-    if not query_embeddings or not query_embeddings[0]:
-        return []
+    try:
+        _ensure_public_corpus_indexed()
+        query_embeddings = generate_embeddings([query], input_type="query")
+        if not query_embeddings or not query_embeddings[0]:
+            return _public_corpus_lexical_fallback(query, corpus_type=corpus_type, top_k=top_k)
+    except Exception as e:
+        logger.warning(f"Public corpus embedding failed ({e}); using lexical fallback.")
+        return _public_corpus_lexical_fallback(query, corpus_type=corpus_type, top_k=top_k)
 
     dim = len(query_embeddings[0])
     _last_used_corpus_dim = dim
 
     coll = get_public_corpus_collection(dimension=dim)
+    candidate_k = min(max(top_k * 2, 8), 30)
     kwargs = {
         "query_embeddings": query_embeddings,
-        "n_results": top_k
+        "n_results": candidate_k
     }
     if corpus_type:
         kwargs["where"] = {"corpus_type": corpus_type}
@@ -535,7 +654,7 @@ def retrieve_public_corpus_chunks(
         res = coll.query(**kwargs)
     except Exception as e:
         logger.warning(f"Error querying public collection {coll.name}: {e}")
-        return []
+        return _public_corpus_lexical_fallback(query, corpus_type=corpus_type, top_k=top_k)
 
     chunks = []
     if res and res.get("documents") and len(res["documents"]) > 0:
@@ -546,7 +665,10 @@ def retrieve_public_corpus_chunks(
         for i, doc_text in enumerate(docs):
             meta = metas[i] if i < len(metas) else {}
             dist = distances[i] if i < len(distances) else None
-            score = round(1.0 - dist, 4) if dist is not None else None
+            raw_score = round(1.0 - dist, 4) if dist is not None else 0.5
+            title_str = meta.get("title", "")
+            fname_str = meta.get("filename", "")
+            hybrid_score = compute_hybrid_relevance_score(doc_text, query, raw_score, source_name=f"{title_str} {fname_str}")
 
             chunks.append({
                 "corpus_id": meta.get("corpus_id", ""),
@@ -559,14 +681,94 @@ def retrieve_public_corpus_chunks(
                 "verdict": meta.get("verdict", ""),
                 "chunk_index": meta.get("chunk_index", 0),
                 "excerpt": doc_text,
-                "score": score
+                "score": hybrid_score
             })
 
-    return chunks
+    chunks.sort(key=lambda c: c.get("score") or 0.0, reverse=True)
+    return chunks[:top_k]
 
 # ==========================================
 # RAG WORKFLOW & GROUNDED GENERATION
 # ==========================================
+
+def _is_pure_greeting(question: str) -> bool:
+    """Detects simple conversational greetings without a legal query."""
+    cleaned = re.sub(r"[^a-zA-Z\s]", "", question).strip().lower()
+    greetings = {
+        "hi", "hello", "hey", "hii", "hiii", "hola",
+        "good morning", "good afternoon", "good evening",
+        "thanks", "thank you", "ok", "okay"
+    }
+    return cleaned in greetings
+
+def _ensure_user_documents_indexed(db: Session, user_id: str, max_docs: int = 20) -> None:
+    """
+    Ensures completed user documents that have extracted text are indexed in the
+    active vector collection when querying across all uploaded documents.
+    """
+    docs = (
+        db.query(Document)
+        .filter(Document.user_id == user_id, Document.upload_status == "completed")
+        .order_by(Document.created_at.desc())
+        .limit(max_docs)
+        .all()
+    )
+    for d in docs:
+        try:
+            if not has_indexed_chunks(d.id):
+                analysis = db.query(DocumentAnalysis).filter(
+                    DocumentAnalysis.document_id == d.id
+                ).first()
+                if analysis and analysis.extracted_text and not analysis.extracted_text.strip().startswith("[Notice: This is a scanned"):
+                    index_document_chunks(
+                        document_id=d.id,
+                        user_id=user_id,
+                        filename=d.filename,
+                        pages=analysis.page_text,
+                        full_text=analysis.extracted_text
+                    )
+        except Exception as e:
+            logger.warning(f"Skipping auto-index for doc {d.id}: {e}")
+
+def _lexical_fallback_chunks(
+    db: Session,
+    user_id: str,
+    query: str,
+    document_id: Optional[str] = None,
+    top_k: int = 6
+) -> List[Dict[str, Any]]:
+    """
+    Resilient SQLite-backed lexical fallback used only if vector retrieval fails transiently.
+    Preserves user-level authorization and real page/document citations.
+    """
+    q = db.query(Document).filter(Document.user_id == user_id, Document.upload_status == "completed")
+    if document_id:
+        q = q.filter(Document.id == document_id)
+    docs = q.order_by(Document.created_at.desc()).limit(10).all()
+
+    scored: List[Dict[str, Any]] = []
+    for d in docs:
+        analysis = db.query(DocumentAnalysis).filter(DocumentAnalysis.document_id == d.id).first()
+        if not analysis or not (analysis.extracted_text or "").strip():
+            continue
+        chunks = chunk_document_text(
+            pages=analysis.page_text,
+            full_text=analysis.extracted_text,
+            chunk_size=settings.CHUNK_SIZE,
+            chunk_overlap=settings.CHUNK_OVERLAP
+        )
+        for ch in chunks:
+            score = compute_hybrid_relevance_score(ch["text"], query, vector_score=0.45, source_name=d.filename)
+            scored.append({
+                "document_id": d.id,
+                "document_name": d.filename,
+                "page_number": ch.get("page_number", 1),
+                "chunk_index": ch.get("chunk_index", 0),
+                "excerpt": ch["text"],
+                "score": score
+            })
+    scored.sort(key=lambda c: c.get("score") or 0.0, reverse=True)
+    return scored[:top_k]
 
 def answer_legal_query(
     db: Session,
@@ -588,6 +790,7 @@ def answer_legal_query(
     """
     # 1. Verify document authorization if document_id is provided
     target_doc = None
+    target_analysis = None
     if document_id:
         target_doc = db.query(Document).filter(
             Document.id == document_id,
@@ -596,103 +799,159 @@ def answer_legal_query(
         if not target_doc:
             raise ValueError("Document not found or unauthorized access.")
 
-        # Ensure document is indexed into vector store
+        target_analysis = db.query(DocumentAnalysis).filter(
+            DocumentAnalysis.document_id == document_id
+        ).first()
+
+        # Ensure document is indexed into active vector store
         if not has_indexed_chunks(document_id):
-            analysis = db.query(DocumentAnalysis).filter(
-                DocumentAnalysis.document_id == document_id
-            ).first()
-            if analysis and analysis.extracted_text:
+            if target_analysis and target_analysis.extracted_text:
                 index_document_chunks(
                     document_id=document_id,
                     user_id=user_id,
                     filename=target_doc.filename,
-                    pages=analysis.page_text,
-                    full_text=analysis.extracted_text
+                    pages=target_analysis.page_text,
+                    full_text=target_analysis.extracted_text
                 )
+    else:
+        # Ensure all completed documents for this user are indexed in the active collection
+        _ensure_user_documents_indexed(db, user_id)
 
-    # 2. Retrieve relevant user document chunks
-    user_chunks = retrieve_relevant_chunks(
-        user_id=user_id,
-        query=question,
-        document_id=document_id
-    )
-
-    # If document_id was requested but no chunks were found in active collection (e.g. model/dim switch),
-    # index into active collection and re-query
-    if document_id and not user_chunks and target_doc:
-        analysis = db.query(DocumentAnalysis).filter(
-            DocumentAnalysis.document_id == document_id
-        ).first()
-        if analysis and analysis.extracted_text:
-            index_document_chunks(
-                document_id=document_id,
-                user_id=user_id,
-                filename=target_doc.filename,
-                pages=analysis.page_text,
-                full_text=analysis.extracted_text,
-                force=True
+    # Handle simple conversational greetings gracefully while listing real indexed docs
+    if _is_pure_greeting(question):
+        user_docs = db.query(Document).filter(
+            Document.user_id == user_id,
+            Document.upload_status == "completed"
+        ).order_by(Document.created_at.desc()).limit(5).all()
+        if target_doc:
+            answer = (
+                f"Hello! I am ready to answer questions grounded in **{target_doc.filename}**. "
+                "Ask about specific clauses, parties, obligations, dates, payment terms, or legal risks."
             )
+        elif user_docs:
+            names = ", ".join(d.filename for d in user_docs[:3])
+            suffix = f" (and {len(user_docs) - 3} more)" if len(user_docs) > 3 else ""
+            answer = (
+                f"Hello! I am LEXIAI. You currently have {len(user_docs)} ready document(s) in scope "
+                f"({names}{suffix}). Ask any specific question about their clauses, terms, or toggle "
+                "'Public Research Corpus' to search Indian Supreme Court judgments and CUAD contracts."
+            )
+        else:
+            answer = (
+                "Hello! I am LEXIAI. Upload a legal document to query its provisions, or enable "
+                "'Public Research Corpus' above to ask questions about Indian Supreme Court precedents and contracts."
+            )
+        sources: List[Dict[str, Any]] = []
+    else:
+        # 2. Retrieve relevant user document chunks (with lexical fallback if embedding fails)
+        try:
             user_chunks = retrieve_relevant_chunks(
                 user_id=user_id,
                 query=question,
                 document_id=document_id
             )
-
-    # 3. Retrieve relevant public corpus chunks if permitted or needed
-    public_chunks: List[Dict[str, Any]] = []
-    if include_public_corpus:
-        # Determine if query mentions cases/precedents/contracts
-        try:
-            public_chunks = retrieve_public_corpus_chunks(query=question, top_k=2)
         except Exception as e:
-            logger.warning(f"Public corpus retrieval error: {e}")
+            logger.warning(f"Vector retrieval failed ({e}); using SQLite lexical chunk fallback.")
+            user_chunks = _lexical_fallback_chunks(
+                db=db,
+                user_id=user_id,
+                query=question,
+                document_id=document_id
+            )
 
-    # 4. Format context string
-    all_sources = []
-    context_parts = []
+        # If document_id was requested but no chunks were found in active collection (e.g. model/dim switch),
+        # index into active collection and re-query
+        if document_id and not user_chunks and target_doc:
+            if target_analysis and target_analysis.extracted_text:
+                try:
+                    index_document_chunks(
+                        document_id=document_id,
+                        user_id=user_id,
+                        filename=target_doc.filename,
+                        pages=target_analysis.page_text,
+                        full_text=target_analysis.extracted_text,
+                        force=True
+                    )
+                    user_chunks = retrieve_relevant_chunks(
+                        user_id=user_id,
+                        query=question,
+                        document_id=document_id
+                    )
+                except Exception as e:
+                    logger.warning(f"Re-index/retrieve failed for doc {document_id} ({e}); falling back to lexical chunks.")
+                    user_chunks = _lexical_fallback_chunks(
+                        db=db,
+                        user_id=user_id,
+                        query=question,
+                        document_id=document_id
+                    )
 
-    for c in user_chunks:
-        context_parts.append(
-            f"[Source Document: {c['document_name']}, Page: {c['page_number']}]\n{c['excerpt']}"
-        )
-        all_sources.append(c)
+        # 3. Retrieve relevant public corpus chunks if explicitly enabled
+        public_chunks: List[Dict[str, Any]] = []
+        if include_public_corpus:
+            pub_k = 4 if not document_id else 2
+            try:
+                public_chunks = retrieve_public_corpus_chunks(query=question, top_k=pub_k)
+            except Exception as e:
+                logger.warning(f"Public corpus retrieval error: {e}")
 
-    for p in public_chunks:
-        cite_str = f" | Citation: {p['citation']}" if p.get("citation") else ""
-        context_parts.append(
-            f"[Public Precedent: {p['title']} | Court: {p['court']} ({p['year']}){cite_str} | File: {p['filename']}]\n{p['excerpt']}"
-        )
-        all_sources.append({
-            "document_id": p.get("corpus_id", ""),
-            "document_name": f"{p.get('title')} ({p.get('citation') or p.get('filename')})",
-            "page_number": 1,
-            "chunk_index": p.get("chunk_index", 0),
-            "excerpt": p.get("excerpt", ""),
-            "score": p.get("score")
-        })
+        # 4. Format context string
+        all_sources = []
+        context_parts = []
 
-    if not context_parts:
-        answer = "Based on the available document evidence, there is insufficient information to answer this question."
-        sources = []
-    else:
-        context_str = "\n\n---\n\n".join(context_parts)
+        # Include verified SQLite summary when querying a specific document to help broad questions
+        if target_doc and target_analysis and (target_analysis.summary or "").strip() and user_chunks:
+            context_parts.append(
+                f"[Source Document Summary: {target_doc.filename}]\n{target_analysis.summary.strip()}"
+            )
 
-        # 5. Handle Chat History
-        chat_history = []
-        if session_id:
-            prior_msgs = db.query(ChatMessage).filter(
-                ChatMessage.session_id == session_id
-            ).order_by(ChatMessage.created_at.asc()).all()
-            for msg in prior_msgs:
-                chat_history.append({"role": msg.role, "content": msg.content})
+        for c in user_chunks:
+            context_parts.append(
+                f"[Source Document: {c['document_name']}, Page: {c['page_number']}]\n{c['excerpt']}"
+            )
+            all_sources.append(c)
 
-        # 6. Generate Grounded Answer
-        answer = generate_grounded_answer(
-            question=question,
-            context=context_str,
-            chat_history=chat_history
-        )
-        sources = all_sources
+        for p in public_chunks:
+            cite_str = f" | Citation: {p['citation']}" if p.get("citation") else ""
+            context_parts.append(
+                f"[Public Precedent: {p['title']} | Court: {p['court']} ({p['year']}){cite_str} | File: {p['filename']}]\n{p['excerpt']}"
+            )
+            all_sources.append({
+                "document_id": p.get("corpus_id", ""),
+                "document_name": f"{p.get('title')} ({p.get('citation') or p.get('filename')})",
+                "page_number": 1,
+                "chunk_index": p.get("chunk_index", 0),
+                "excerpt": p.get("excerpt", ""),
+                "score": p.get("score")
+            })
+
+        if not context_parts:
+            answer = "Based on the available document evidence, there is insufficient information to answer this question."
+            sources = []
+        else:
+            context_str = "\n\n---\n\n".join(context_parts)
+
+            # 5. Handle Chat History (verified session ownership)
+            chat_history = []
+            if session_id:
+                owned_session = db.query(ChatSession).filter(
+                    ChatSession.id == session_id,
+                    ChatSession.user_id == user_id
+                ).first()
+                if owned_session:
+                    prior_msgs = db.query(ChatMessage).filter(
+                        ChatMessage.session_id == owned_session.id
+                    ).order_by(ChatMessage.created_at.asc()).all()
+                    for msg in prior_msgs:
+                        chat_history.append({"role": msg.role, "content": msg.content})
+
+            # 6. Generate Grounded Answer
+            answer = generate_grounded_answer(
+                question=question,
+                context=context_str,
+                chat_history=chat_history
+            )
+            sources = all_sources
 
     # 7. Persist Chat Session & Messages
     session = None

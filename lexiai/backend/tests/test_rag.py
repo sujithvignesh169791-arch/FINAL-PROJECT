@@ -208,3 +208,42 @@ def test_cross_user_data_isolation():
         # User 2 cross-document search should NOT retrieve User 1's document
         chunks_user2 = retrieve_relevant_chunks(user_id="different_user_id_456", query="Project X")
         assert not any(c["document_id"] == doc_id1 for c in chunks_user2)
+
+# 15. Greeting handling
+def test_greeting_returns_helpful_prompt():
+    token = test_login()
+    headers = {"Authorization": f"Bearer {token}"}
+
+    res = client.post("/api/v1/chat/query", headers=headers, json={"question": "hi"})
+    assert res.status_code == 200
+    data = res.json()
+    assert "insufficient information" not in data["answer"].lower()
+    assert "lexiai" in data["answer"].lower()
+    assert data["sources"] == []
+
+# 16. All Uploaded Documents scope auto-indexes unindexed docs
+def test_all_documents_scope_auto_indexes_and_answers():
+    import uuid
+    u_email = f"all_scope_{uuid.uuid4().hex[:6]}@example.com"
+    client.post("/api/v1/auth/signup", json={"email": u_email, "password": "password123", "full_name": "Scope User"})
+    token = client.post("/api/v1/auth/login", data={"username": u_email, "password": "password123"}).json()["access_token"]
+    headers = {"Authorization": f"Bearer {token}"}
+
+    doc_id = upload_test_doc(
+        headers,
+        content="Leave and License Agreement: The Licensee shall pay monthly compensation of INR 45,000 by the 5th of each month. Lock-in period is 6 months.",
+        filename="leave_license_sample.txt"
+    )
+
+    mock_answer = "The monthly compensation is INR 45,000 due by the 5th of each month, with a 6-month lock-in period [Source Document: leave_license_sample.txt, Page: 1]."
+    with patch("app.ai.rag_service.generate_embeddings", side_effect=mock_generate_embeddings), \
+         patch("app.ai.rag_service.generate_grounded_answer", return_value=mock_answer):
+        res = client.post(
+            "/api/v1/chat/query",
+            headers=headers,
+            json={"question": "What is the monthly compensation and lock-in period?"}
+        )
+        assert res.status_code == 200
+        data = res.json()
+        assert "45,000" in data["answer"]
+        assert any(s["document_id"] == doc_id for s in data["sources"])

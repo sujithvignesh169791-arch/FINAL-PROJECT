@@ -1,6 +1,5 @@
 "use client";
 
-import { motion } from "framer-motion";
 import { Bell, Lock, Monitor, Shield } from "lucide-react";
 
 export default function SettingsPage() {

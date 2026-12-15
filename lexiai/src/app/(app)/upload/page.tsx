@@ -1,16 +1,45 @@
 "use client";
 
 import { motion } from "framer-motion";
-import { CloudUpload, File as FileIcon, X } from "lucide-react";
-import { useState } from "react";
+import { AlertTriangle, CloudUpload, File as FileIcon, X } from "lucide-react";
+import { useEffect, useState } from "react";
 import Link from "next/link";
+import { useRouter } from "next/navigation";
 import { apiFetch, getAuthToken } from "@/lib/api";
 
 export default function UploadPage() {
+  const router = useRouter();
   const [isDragging, setIsDragging] = useState(false);
   const [files, setFiles] = useState<{name: string, size: string, status: string, id?: string}[]>([]);
+  const [authRequired, setAuthRequired] = useState(false);
+
+  useEffect(() => {
+    let ignore = false;
+    const checkAuth = async () => {
+      await Promise.resolve();
+      if (!ignore && !getAuthToken()) {
+        setAuthRequired(true);
+      }
+    };
+    void checkAuth();
+
+    const handleAuthExpired = () => setAuthRequired(true);
+    window.addEventListener("lexiai:auth-expired", handleAuthExpired);
+    return () => {
+      ignore = true;
+      window.removeEventListener("lexiai:auth-expired", handleAuthExpired);
+    };
+  }, []);
 
   const uploadFile = async (file: File) => {
+    const token = getAuthToken();
+    if (!token) {
+      setAuthRequired(true);
+      router.push("/login");
+      return;
+    }
+
+    setAuthRequired(false);
     const fileObj = {
       name: file.name,
       size: (file.size / (1024 * 1024)).toFixed(2) + " MB",
@@ -23,19 +52,19 @@ export default function UploadPage() {
     formData.append("file", file);
 
     try {
-      const token = getAuthToken();
-      if (!token) {
-        alert("Please sign in first to upload documents.");
-        window.location.href = "/login";
-        return;
-      }
-
       const res = await apiFetch("/api/v1/documents/upload", {
         method: "POST",
         body: formData
       });
-      const data = await res.json();
+      const data = await res.json().catch(() => ({}));
       
+      if (res.status === 401) {
+        setAuthRequired(true);
+        setFiles(prev => prev.filter(f => f.name !== file.name));
+        router.push("/login");
+        return;
+      }
+
       if (res.ok) {
         // Poll status
         const docId = data.id;
@@ -43,6 +72,11 @@ export default function UploadPage() {
         const poll = setInterval(async () => {
           try {
             const pollRes = await apiFetch(`/api/v1/documents/jobs/${docId}`);
+            if (pollRes.status === 401) {
+              clearInterval(poll);
+              setAuthRequired(true);
+              return;
+            }
             const pollData = await pollRes.json();
             if (pollData.status === "completed" || pollData.status === "failed") {
               clearInterval(poll);
@@ -50,7 +84,7 @@ export default function UploadPage() {
             } else {
               setFiles(prev => prev.map(f => f.name === file.name ? { ...f, status: pollData.status } : f));
             }
-          } catch (pollErr) {
+          } catch {
             clearInterval(poll);
           }
         }, 1500);
@@ -58,7 +92,7 @@ export default function UploadPage() {
         const errorMsg = typeof data.detail === "object" ? JSON.stringify(data.detail) : (data.detail || "Upload failed");
         setFiles(prev => prev.map(f => f.name === file.name ? { ...f, status: `Error: ${errorMsg}` } : f));
       }
-    } catch (err) {
+    } catch {
       setFiles(prev => prev.map(f => f.name === file.name ? { ...f, status: "Could not connect to backend" } : f));
     }
   };
@@ -91,6 +125,18 @@ export default function UploadPage() {
         <h1 className="text-3xl font-serif font-semibold text-ivory mb-2">Upload Document</h1>
         <p className="text-white/50">Upload legal documents for analysis, comparison, or risk assessment.</p>
       </div>
+
+      {authRequired && (
+        <div className="p-4 rounded-xl bg-burgundy/10 border border-burgundy/30 text-ivory flex items-center justify-between gap-4">
+          <div className="flex items-center gap-3">
+            <AlertTriangle className="w-5 h-5 text-burgundy shrink-0" />
+            <span className="text-sm">Please sign in first to upload and analyze documents.</span>
+          </div>
+          <Link href="/login" className="text-xs font-semibold px-3 py-1.5 rounded-lg bg-gold text-charcoal hover:bg-gold/90 transition-colors shrink-0">
+            Sign In
+          </Link>
+        </div>
+      )}
 
       <div className="glass rounded-2xl border border-white/5 bg-white/5 p-1">
         <div 
@@ -141,7 +187,7 @@ export default function UploadPage() {
                   </div>
                   <div>
                     <p className="text-sm font-medium text-ivory">{file.name}</p>
-                    <p className="text-xs text-white/50">{file.size}</p>
+                    <p className="text-xs text-white/50">{file.size} &bull; {file.status}</p>
                   </div>
                 </div>
                 <button 

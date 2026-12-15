@@ -4,7 +4,9 @@
  * Automatically injects stored JWT Bearer token into Authorization headers.
  */
 
-export const API_BASE_URL = process.env.NEXT_PUBLIC_API_BASE_URL || "http://localhost:8000";
+export const API_BASE_URL = (
+  process.env.NEXT_PUBLIC_API_BASE_URL || "http://localhost:8000"
+).replace(/\/+$/, "");
 
 export function getAuthToken(): string {
   if (typeof window === "undefined") return "";
@@ -26,9 +28,9 @@ export async function apiFetch(endpoint: string, options: RequestInit = {}): Pro
   const cleanEndpoint = endpoint.startsWith("/") ? endpoint : `/${endpoint}`;
   const url = `${API_BASE_URL}${cleanEndpoint}`;
 
-  // Retry up to 2 times for transient network/connection drops (e.g. uvicorn reload)
-  const maxAttempts = 3;
-  let lastError: any = null;
+  // Retry for transient network/connection drops (e.g. uvicorn reload or free-tier cold start)
+  const maxAttempts = 4;
+  let lastError: unknown = null;
 
   for (let attempt = 1; attempt <= maxAttempts; attempt++) {
     try {
@@ -43,12 +45,12 @@ export async function apiFetch(endpoint: string, options: RequestInit = {}): Pro
       }
 
       return response;
-    } catch (err: any) {
+    } catch (err: unknown) {
       lastError = err;
-      // Only retry on network errors (e.g. Failed to fetch) and for safe methods
+      // Retry on network errors (e.g. Failed to fetch / cold start wakeup) for safe methods
       const method = (options.method || "GET").toUpperCase();
       if ((method === "GET" || method === "HEAD") && attempt < maxAttempts) {
-        await new Promise((resolve) => setTimeout(resolve, attempt * 600));
+        await new Promise((resolve) => setTimeout(resolve, attempt * 1000));
         continue;
       }
       throw new Error(

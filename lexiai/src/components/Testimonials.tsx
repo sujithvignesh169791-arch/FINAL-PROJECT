@@ -40,7 +40,7 @@ export default function Testimonials() {
     const scroller = scrollRef.current;
     
     // Simple infinite scroll effect
-    let ctx = gsap.context(() => {
+    const ctx = gsap.context(() => {
       gsap.to(scroller, {
         x: "-50%",
         ease: "none",
@@ -87,7 +87,7 @@ export default function Testimonials() {
         {[...testimonials, ...testimonials].map((t, idx) => (
           <div key={idx} className="w-80 md:w-96 flex-shrink-0 glass-dark p-10 border border-white/5 rounded-sm hover:border-[var(--color-gold)]/30 transition-colors duration-500">
             <p className="text-[var(--color-ivory)]/80 font-light leading-relaxed mb-8 italic">
-              "{t.quote}"
+              &ldquo;{t.quote}&rdquo;
             </p>
             <div className="flex items-center gap-4">
               <div className="w-12 h-12 rounded-full bg-[var(--color-charcoal)] border border-white/10 flex items-center justify-center text-[var(--color-gold)] font-serif">

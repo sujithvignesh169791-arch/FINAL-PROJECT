@@ -1,61 +1,82 @@
 "use client";
 
 import { motion } from "framer-motion";
-import { Download, FileBarChart, Filter, Loader2, FileText, CheckCircle } from "lucide-react";
+import { Download, FileBarChart, Loader2 } from "lucide-react";
 import { useEffect, useState } from "react";
 import { apiFetch, getAuthToken } from "@/lib/api";
 
+interface ReportItem {
+  id: string;
+  title: string;
+  date: string;
+  type: string;
+  details: string;
+}
+
+interface DocApiResponse {
+  id: string;
+  filename: string;
+  file_type?: string;
+  created_at?: string;
+}
+
 export default function ReportsPage() {
   const [loading, setLoading] = useState(true);
-  const [reports, setReports] = useState<any[]>([]);
+  const [reports, setReports] = useState<ReportItem[]>([]);
 
   useEffect(() => {
+    let ignore = false;
+
     const fetchReportsData = async () => {
+      await Promise.resolve();
       const token = getAuthToken();
       if (!token) {
-        setLoading(false);
+        if (!ignore) setLoading(false);
         return;
       }
 
       try {
         const docsRes = await apiFetch("/api/v1/documents");
         if (docsRes.ok) {
-          const docs = await docsRes.json();
+          const docs: DocApiResponse[] = await docsRes.json();
           if (Array.isArray(docs)) {
-            const generated: any[] = [
+            const generated: ReportItem[] = [
               {
                 id: "rep-summary",
                 title: "Executive Portfolio Risk & Compliance Summary",
-                date: new Date().toLocaleDateString(),
+                date: new Date().toLocaleDateString("en-US"),
                 type: "PDF",
                 details: `Consolidated risk and favorability report across ${docs.length} database matters.`
               }
             ];
 
-            docs.slice(0, 5).forEach((d: any) => {
+            docs.slice(0, 5).forEach((d) => {
               generated.push({
                 id: `rep-${d.id}`,
                 title: `${d.filename} - Structured Legal Audit`,
-                date: d.created_at ? new Date(d.created_at).toLocaleDateString() : new Date().toLocaleDateString(),
+                date: d.created_at ? new Date(d.created_at).toLocaleDateString("en-US") : new Date().toLocaleDateString("en-US"),
                 type: d.file_type ? d.file_type.toUpperCase() : "PDF",
                 details: `Extracted covenants, liabilities, and statutory citations for ${d.filename}.`
               });
             });
 
-            setReports(generated);
+            if (!ignore) setReports(generated);
           }
         }
       } catch (err) {
         console.error("Failed to load reports:", err);
       } finally {
-        setLoading(false);
+        if (!ignore) setLoading(false);
       }
     };
 
-    fetchReportsData();
+    void fetchReportsData();
+    return () => {
+      ignore = true;
+    };
   }, []);
 
-  const handleExport = (report: any) => {
+  const handleExport = (report: ReportItem) => {
     const blob = new Blob([
       `LEXIAI LEGAL REPORT\n` +
       `Title: ${report.title}\n` +
@@ -74,64 +95,59 @@ export default function ReportsPage() {
 
   return (
     <div className="space-y-6 pb-10 max-w-5xl mx-auto">
-      <div className="flex flex-col sm:flex-row sm:items-end justify-between gap-4">
-        <div>
-          <h1 className="text-3xl font-serif font-semibold text-ivory mb-2">Reports & Exports</h1>
-          <p className="text-white/50">Generate, audit, and export insights directly from your active case portfolio.</p>
-        </div>
-        <div className="flex gap-3">
-          <button 
-            onClick={() => reports.forEach(r => handleExport(r))}
-            className="flex items-center gap-2 px-4 py-2 rounded-lg bg-gold text-charcoal border border-gold hover:bg-gold/90 transition-colors text-sm font-semibold"
-          >
-            <Download className="w-4 h-4" />
-            Export All
-          </button>
-        </div>
+      <div>
+        <h1 className="text-3xl font-serif font-semibold text-ivory mb-2">Legal Reports</h1>
+        <p className="text-white/50 text-sm">
+          Download, export, and inspect audit-ready legal summaries generated across your active matters.
+        </p>
       </div>
 
-      {loading ? (
-        <div className="p-16 glass rounded-2xl border border-white/5 flex justify-center items-center">
-          <Loader2 className="w-8 h-8 animate-spin text-gold" />
+      <div className="glass rounded-xl border border-white/5 bg-white/5 overflow-hidden">
+        <div className="p-4 border-b border-white/5 flex items-center justify-between">
+          <div className="flex items-center gap-2">
+            <FileBarChart className="w-4 h-4 text-gold" />
+            <span className="text-sm font-medium text-ivory">Generated Portfolio Reports</span>
+          </div>
         </div>
-      ) : reports.length === 0 ? (
-        <div className="p-8 text-center text-white/50 border border-white/5 rounded-xl">
-          No reports available. Upload documents to generate audit and compliance reports.
-        </div>
-      ) : (
-        <div className="grid grid-cols-1 md:grid-cols-2 gap-6">
-          {reports.map((report, i) => (
-            <motion.div 
-              key={report.id || i}
-              initial={{ opacity: 0, scale: 0.98 }}
-              animate={{ opacity: 1, scale: 1 }}
-              transition={{ delay: i * 0.08 }}
-              className="glass p-5 rounded-xl border border-white/5 bg-white/5 hover:bg-white/10 transition-all flex items-center justify-between group"
-            >
-              <div className="flex items-center gap-4">
-                <div className="p-3 rounded-lg bg-navy text-gold shrink-0">
-                  <FileBarChart className="w-6 h-6" />
-                </div>
-                <div>
-                  <h4 className="text-sm font-medium text-ivory group-hover:text-gold transition-colors">{report.title}</h4>
-                  <div className="flex items-center gap-2 mt-1">
-                    <span className="text-xs text-white/40">{report.date}</span>
-                    <span className="text-[10px] bg-white/10 text-white/70 px-1.5 py-0.5 rounded uppercase tracking-wider">{report.type}</span>
-                  </div>
-                  <p className="text-xs text-white/50 mt-1 line-clamp-1">{report.details}</p>
-                </div>
-              </div>
-              <button 
-                onClick={() => handleExport(report)}
-                className="p-2 rounded-lg hover:bg-white/10 text-white/50 hover:text-ivory transition-colors shrink-0 ml-2"
-                title="Download Report"
+
+        {loading ? (
+          <div className="p-16 flex flex-col items-center justify-center gap-3">
+            <Loader2 className="w-8 h-8 text-gold animate-spin" />
+            <span className="text-sm text-white/50">Compiling report catalog from database...</span>
+          </div>
+        ) : (
+          <div className="divide-y divide-white/5">
+            {reports.map((report, idx) => (
+              <motion.div
+                key={report.id}
+                initial={{ opacity: 0, y: 10 }}
+                animate={{ opacity: 1, y: 0 }}
+                transition={{ delay: idx * 0.05 }}
+                className="p-6 flex flex-col sm:flex-row items-start sm:items-center justify-between gap-4 hover:bg-white/5 transition-colors"
               >
-                <Download className="w-4 h-4" />
-              </button>
-            </motion.div>
-          ))}
-        </div>
-      )}
+                <div className="space-y-1 max-w-xl">
+                  <div className="flex items-center gap-2">
+                    <span className="text-xs font-mono font-medium px-2 py-0.5 rounded bg-gold/10 text-gold border border-gold/20">
+                      {report.type}
+                    </span>
+                    <h3 className="text-base font-medium text-ivory">{report.title}</h3>
+                  </div>
+                  <p className="text-xs text-white/50">{report.details}</p>
+                  <span className="text-[11px] text-white/30 block">Compiled: {report.date}</span>
+                </div>
+
+                <button
+                  onClick={() => handleExport(report)}
+                  className="flex items-center gap-2 px-3.5 py-2 rounded-lg bg-white/5 border border-white/10 hover:bg-white/10 text-ivory hover:text-gold transition-colors text-xs font-medium shrink-0 cursor-pointer"
+                >
+                  <Download className="w-3.5 h-3.5" />
+                  Export Report
+                </button>
+              </motion.div>
+            ))}
+          </div>
+        )}
+      </div>
     </div>
   );
 }

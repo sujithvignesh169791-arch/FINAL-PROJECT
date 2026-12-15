@@ -1,14 +1,20 @@
 import os
+import time
+import logging
 import tempfile
-from fastapi import FastAPI, HTTPException, BackgroundTasks
+from collections import defaultdict, deque
+from contextlib import asynccontextmanager
+from fastapi import FastAPI, HTTPException, BackgroundTasks, Request
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import JSONResponse
 from pydantic import BaseModel
+from sqlalchemy import text
 from supabase import create_client, Client
 from pypdf import PdfReader
 from dotenv import load_dotenv
 
 from app.routers import auth, documents, chat, cases, risk, comparison
-from app.db.session import engine
+from app.db.session import engine, SessionLocal
 from app.db.base import Base
 # Import all models to ensure they are registered with Base
 from app.models.user import User
@@ -17,40 +23,97 @@ from app.models.analysis import DocumentAnalysis
 from app.models.chat import ChatSession, ChatMessage
 from app.models.corpus import PublicCorpusDocument
 from app.core.config import settings
+from app.services.dataset_ingestion import seed_public_corpus_from_bundle
 
 # Load environment variables
 load_dotenv()
 
-# Create tables for testing/local dev
+logging.basicConfig(
+    level=logging.INFO,
+    format="%(asctime)s [%(levelname)s] %(name)s: %(message)s"
+)
+logger = logging.getLogger(__name__)
+
+# Create tables for testing/local dev/fresh DBs
 Base.metadata.create_all(bind=engine)
 
-app = FastAPI(title="LEXIAI Backend API")
 
-# CORS setup
+@asynccontextmanager
+async def lifespan(app: FastAPI):
+    if settings.ENVIRONMENT.lower() == "production" and settings.SECRET_KEY == "supersecretkey12345":
+        logger.warning("Default SECRET_KEY detected in production; configure a strong SECRET_KEY env var.")
+    db = SessionLocal()
+    try:
+        seed_public_corpus_from_bundle(db)
+    except Exception as e:
+        logger.warning(f"Startup corpus seed check failed: {e}")
+    finally:
+        db.close()
+    yield
+
+
+app = FastAPI(title="LEXIAI Backend API", lifespan=lifespan)
+
+# Lightweight in-memory sliding-window rate limiter to protect AI & auth endpoints
+_RATE_WINDOW_SEC = 60.0
+_RATE_BUCKETS: dict[str, deque[float]] = defaultdict(deque)
+
+
+@app.middleware("http")
+async def rate_limit_middleware(request: Request, call_next):
+    path = request.url.path
+    client_host = request.client.host if request.client else "unknown"
+    is_protected = path in ("/api/v1/chat/query", "/api/v1/auth/login", "/api/v1/auth/signup") or (
+        path.startswith("/api/v1/documents/") and path.endswith("/analyze")
+    )
+    if client_host != "testclient" and is_protected:
+        limit = 40
+        bucket_key = f"{client_host}:{path.split('/')[3] if len(path.split('/')) > 3 else 'api'}"
+        now = time.monotonic()
+        bucket = _RATE_BUCKETS[bucket_key]
+        while bucket and (now - bucket[0]) > _RATE_WINDOW_SEC:
+            bucket.popleft()
+        if len(bucket) >= limit:
+            return JSONResponse(
+                status_code=429,
+                content={"detail": "Rate limit exceeded. Please wait a moment and try again."}
+            )
+        bucket.append(now)
+    return await call_next(request)
+
+
+# CORS setup (supports localhost dev, explicit production origins, and Vercel preview/prod domains)
+_raw_origins = [
+    "http://localhost:3000",
+    "http://127.0.0.1:3000",
+    "http://localhost:3001",
+    "http://127.0.0.1:3001",
+]
+for raw_group in (settings.FRONTEND_URL_PROD, settings.CORS_ORIGINS):
+    if raw_group:
+        for origin in raw_group.split(","):
+            cleaned = origin.strip().rstrip("/")
+            if cleaned and cleaned not in _raw_origins:
+                _raw_origins.append(cleaned)
+
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=[
-        "http://localhost:3000",
-        "http://127.0.0.1:3000",
-        "http://localhost:3001",
-        "http://127.0.0.1:3001",
-        settings.FRONTEND_URL_PROD,
-    ],
-    allow_origin_regex=r"^https?://(localhost|127\.0\.0\.1)(:[0-9]+)?$",
+    allow_origins=_raw_origins,
+    allow_origin_regex=settings.CORS_ORIGIN_REGEX,
     allow_credentials=True,
     allow_methods=["*"],
     allow_headers=["*"],
 )
 
-# Initialize Supabase Client (Service Role Key recommended for backend writes)
-SUPABASE_URL = os.getenv("SUPABASE_URL", "http://127.0.0.1:54321")
-SUPABASE_SERVICE_ROLE_KEY = os.getenv("SUPABASE_SERVICE_ROLE_KEY") or os.getenv("SUPABASE_SECRET_KEY", "")
+# Initialize Supabase Client only when explicitly configured
+SUPABASE_URL = os.getenv("SUPABASE_URL", "").strip()
+SUPABASE_SERVICE_ROLE_KEY = (os.getenv("SUPABASE_SERVICE_ROLE_KEY") or os.getenv("SUPABASE_SECRET_KEY", "")).strip()
 supabase: Client | None = None
 if SUPABASE_URL and SUPABASE_SERVICE_ROLE_KEY:
     try:
         supabase = create_client(SUPABASE_URL, SUPABASE_SERVICE_ROLE_KEY)
     except Exception as e:
-        print(f"Warning: Failed to initialize Supabase client: {e}")
+        logger.warning(f"Failed to initialize Supabase client: {e}")
 
 # Include modular routers
 app.include_router(auth.router, prefix="/api/v1")
@@ -89,9 +152,9 @@ def process_document_background(document_id: str, file_path: str):
         reader = PdfReader(temp_path)
         full_text = ""
         for page in reader.pages:
-            text = page.extract_text()
-            if text:
-                full_text += text + "\n"
+            page_text = page.extract_text()
+            if page_text:
+                full_text += page_text + "\n"
 
         os.remove(temp_path)  # Clean up temp file
 
@@ -138,5 +201,11 @@ def read_root():
 
 @app.get("/health")
 def health_check():
-    return {"status": "healthy"}
-
+    db_status = "ok"
+    try:
+        with engine.connect() as conn:
+            conn.execute(text("SELECT 1"))
+    except Exception as e:
+        logger.error(f"Health check DB error: {e}")
+        raise HTTPException(status_code=503, detail="Database unavailable")
+    return {"status": "healthy", "database": db_status, "environment": settings.ENVIRONMENT}

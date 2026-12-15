@@ -3,9 +3,12 @@
 import { motion } from "framer-motion";
 import { ArrowRight, Lock, Mail, Scale, User } from "lucide-react";
 import Link from "next/link";
+import { useRouter } from "next/navigation";
 import { useState } from "react";
+import { API_BASE_URL } from "@/lib/api";
 
 export default function SignupPage() {
+  const router = useRouter();
   const [name, setName] = useState("");
   const [email, setEmail] = useState("");
   const [password, setPassword] = useState("");
@@ -13,7 +16,7 @@ export default function SignupPage() {
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
     try {
-      const res = await fetch("http://localhost:8000/api/v1/auth/signup", {
+      const res = await fetch(`${API_BASE_URL}/api/v1/auth/signup`, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
@@ -25,11 +28,11 @@ export default function SignupPage() {
       const data = await res.json();
       if (res.ok) {
         alert("Account created successfully! Please sign in.");
-        window.location.href = "/login";
+        router.push("/login");
       } else {
         alert("Signup failed: " + (data.detail || "Unknown error"));
       }
-    } catch (err) {
+    } catch {
       alert("Signup failed: Could not connect to backend");
     }
   };
@@ -62,7 +65,7 @@ export default function SignupPage() {
             <Scale className="w-6 h-6" />
           </div>
           <h1 className="text-3xl font-serif font-semibold text-ivory mb-2">Request Access</h1>
-          <p className="text-white/50 text-sm text-center">Join LEXIAI's premier legal workspace</p>
+          <p className="text-white/50 text-sm text-center">Join LEXIAI&apos;s premier legal workspace</p>
         </div>
 
         <form onSubmit={handleSubmit} className="space-y-5">

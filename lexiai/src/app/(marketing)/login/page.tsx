@@ -3,9 +3,12 @@
 import { motion } from "framer-motion";
 import { ArrowRight, Lock, Mail, Scale } from "lucide-react";
 import Link from "next/link";
+import { useRouter } from "next/navigation";
 import { useState } from "react";
+import { API_BASE_URL } from "@/lib/api";
 
 export default function LoginPage() {
+  const router = useRouter();
   const [email, setEmail] = useState("");
   const [password, setPassword] = useState("");
 
@@ -16,7 +19,7 @@ export default function LoginPage() {
       formData.append("username", email);
       formData.append("password", password);
 
-      const res = await fetch("http://localhost:8000/api/v1/auth/login", {
+      const res = await fetch(`${API_BASE_URL}/api/v1/auth/login`, {
         method: "POST",
         headers: {
           "Content-Type": "application/x-www-form-urlencoded",
@@ -26,12 +29,12 @@ export default function LoginPage() {
       const data = await res.json();
       if (res.ok && data.access_token) {
         localStorage.setItem("token", data.access_token);
-        window.location.href = "/analysis";
+        router.push("/analysis");
       } else {
         const errorMsg = typeof data.detail === "object" ? JSON.stringify(data.detail) : data.detail;
         alert("Login failed: " + (errorMsg || "Invalid credentials"));
       }
-    } catch (err) {
+    } catch {
       alert("Login failed: Could not connect to backend");
     }
   };
@@ -115,7 +118,7 @@ export default function LoginPage() {
         </form>
 
         <p className="mt-8 text-center text-sm text-white/50">
-          Don't have an account?{" "}
+          Don&apos;t have an account?{" "}
           <Link href="/signup" className="text-gold hover:text-gold/80 font-medium transition-colors">
             Request access
           </Link>

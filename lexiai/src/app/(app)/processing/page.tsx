@@ -1,7 +1,7 @@
 "use client";
 
 import { motion } from "framer-motion";
-import { FileText, Loader2, CheckCircle, Database } from "lucide-react";
+import { Loader2, CheckCircle } from "lucide-react";
 import { useEffect, useState } from "react";
 import Link from "next/link";
 

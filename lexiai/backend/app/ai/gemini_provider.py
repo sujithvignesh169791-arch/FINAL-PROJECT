@@ -203,7 +203,8 @@ def combine_chunk_analyses_structured(
 
 def generate_embeddings(
     texts: List[str],
-    model_name: Optional[str] = None
+    model_name: Optional[str] = None,
+    input_type: str = "passage"
 ) -> List[List[float]]:
     """
     Generates vector embeddings for a list of texts using the official SDK.
