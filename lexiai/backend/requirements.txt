@@ -22,5 +22,3 @@ pypdf>=5.0.0
 json-repair>=0.30.0
 pillow>=10.0.0
 pytesseract>=0.3.10
-
-json-repair>=0.30.0
