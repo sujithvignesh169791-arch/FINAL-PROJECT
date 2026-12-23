@@ -193,3 +193,47 @@ def test_extract_and_validate_json_missing_comma_repair():
     assert result.risk_score == 82.0
 
 
+def test_bolt_e4b_auto_upgraded_to_lightning_without_thinking():
+    mock_choice = MagicMock()
+    mock_choice.message.content = "Payment is due within 30 days per Section 4."
+    mock_response = MagicMock(choices=[mock_choice])
+
+    mock_client = MagicMock()
+    mock_client.chat.completions.create.return_value = mock_response
+
+    with patch("app.ai.nvidia_provider.get_nvidia_client", return_value=mock_client):
+        with patch("app.ai.nvidia_provider.settings.NVIDIA_MODEL", "nvidia/nemotron-3.5-bolt-e4b"):
+            answer = generate_grounded_answer(
+                question="When is payment due?",
+                context="[Document Excerpt 1 - Source: contract.pdf, Page 1]\nSection 4: 30 days."
+            )
+            assert "30 days" in answer
+            call_kwargs = mock_client.chat.completions.create.call_args.kwargs
+            assert call_kwargs["model"] == "nvidia/nemotron-3.5-lightning-30b-a3b"
+            assert call_kwargs["extra_body"] == {"chat_template_kwargs": {"enable_thinking": False}}
+
+
+def test_generate_grounded_answer_falls_back_on_primary_failure():
+    fallback_choice = MagicMock()
+    fallback_choice.message.content = "Grounded answer from fallback model."
+    fallback_response = MagicMock(choices=[fallback_choice])
+
+    mock_client = MagicMock()
+    mock_client.chat.completions.create.side_effect = [
+        RuntimeError("Primary model timed out"),
+        fallback_response,
+    ]
+
+    with patch("app.ai.nvidia_provider.get_nvidia_client", return_value=mock_client):
+        answer = generate_grounded_answer(
+            question="What is the notice period?",
+            context="[Document Excerpt 1 - Source: contract.pdf, Page 1]\nNotice period is 60 days.",
+            model_name="nvidia/nemotron-3.5-lightning-30b-a3b",
+        )
+        assert answer == "Grounded answer from fallback model."
+        assert mock_client.chat.completions.create.call_count == 2
+        assert mock_client.chat.completions.create.call_args_list[0].kwargs["model"] == "nvidia/nemotron-3.5-lightning-30b-a3b"
+        assert mock_client.chat.completions.create.call_args_list[1].kwargs["model"] == "nvidia/nemotron-3-nano-omni-30b-a3b-reasoning"
+
+
+

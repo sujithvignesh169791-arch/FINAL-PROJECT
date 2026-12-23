@@ -4,16 +4,29 @@ import { motion } from "framer-motion";
 import { ArrowRight, Lock, Mail, Scale } from "lucide-react";
 import Link from "next/link";
 import { useRouter } from "next/navigation";
-import { useState } from "react";
-import { API_BASE_URL } from "@/lib/api";
+import { useEffect, useState } from "react";
+import { API_BASE_URL, formatApiError } from "@/lib/api";
 
 export default function LoginPage() {
   const router = useRouter();
   const [email, setEmail] = useState("");
   const [password, setPassword] = useState("");
+  const [submitting, setSubmitting] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+  const [notice, setNotice] = useState<string | null>(null);
+
+  useEffect(() => {
+    if (typeof window === "undefined") return;
+    const created = new URLSearchParams(window.location.search).get("created");
+    if (created === "1") {
+      setNotice("Account created. Sign in with the email and password you just registered.");
+    }
+  }, []);
 
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
+    setSubmitting(true);
+    setError(null);
     try {
       const formData = new URLSearchParams();
       formData.append("username", email);
@@ -26,16 +39,17 @@ export default function LoginPage() {
         },
         body: formData.toString(),
       });
-      const data = await res.json();
+      const data = await res.json().catch(() => ({}));
       if (res.ok && data.access_token) {
         localStorage.setItem("token", data.access_token);
         router.push("/analysis");
-      } else {
-        const errorMsg = typeof data.detail === "object" ? JSON.stringify(data.detail) : data.detail;
-        alert("Login failed: " + (errorMsg || "Invalid credentials"));
+        return;
       }
+      setError(formatApiError(data, "Invalid email or password"));
     } catch {
-      alert("Login failed: Could not connect to backend");
+      setError(`Could not reach the backend at ${API_BASE_URL}`);
+    } finally {
+      setSubmitting(false);
     }
   };
 
@@ -70,6 +84,9 @@ export default function LoginPage() {
           <p className="text-white/50 text-sm text-center">Sign in to access your legal dashboard</p>
         </div>
 
+        {notice && <p className="mb-4 text-sm text-green-400 text-center">{notice}</p>}
+        {error && <p className="mb-4 text-sm text-burgundy text-center">{error}</p>}
+
         <form onSubmit={handleSubmit} className="space-y-5">
           <div className="space-y-2">
             <label className="text-xs font-medium text-white/70 uppercase tracking-wider">Email Address</label>
@@ -89,7 +106,7 @@ export default function LoginPage() {
           <div className="space-y-2">
             <div className="flex items-center justify-between">
               <label className="text-xs font-medium text-white/70 uppercase tracking-wider">Password</label>
-              <Link href="#" className="text-xs text-gold hover:text-gold/80 transition-colors">
+              <Link href="/forgot-password" className="text-xs text-gold hover:text-gold/80 transition-colors">
                 Forgot password?
               </Link>
             </div>
@@ -110,9 +127,10 @@ export default function LoginPage() {
             whileHover={{ scale: 1.01 }}
             whileTap={{ scale: 0.99 }}
             type="submit"
-            className="w-full bg-gold text-charcoal font-semibold py-3 rounded-lg mt-6 flex items-center justify-center gap-2 hover:bg-gold/90 transition-all shadow-[0_0_20px_rgba(212,175,55,0.2)]"
+            disabled={submitting}
+            className="w-full bg-gold text-charcoal font-semibold py-3 rounded-lg mt-6 flex items-center justify-center gap-2 hover:bg-gold/90 transition-all shadow-[0_0_20px_rgba(212,175,55,0.2)] disabled:opacity-60"
           >
-            Sign In
+            {submitting ? "Signing in..." : "Sign In"}
             <ArrowRight className="w-4 h-4" />
           </motion.button>
         </form>

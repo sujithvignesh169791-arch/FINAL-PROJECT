@@ -5,16 +5,20 @@ import { ArrowRight, Lock, Mail, Scale, User } from "lucide-react";
 import Link from "next/link";
 import { useRouter } from "next/navigation";
 import { useState } from "react";
-import { API_BASE_URL } from "@/lib/api";
+import { API_BASE_URL, formatApiError } from "@/lib/api";
 
 export default function SignupPage() {
   const router = useRouter();
   const [name, setName] = useState("");
   const [email, setEmail] = useState("");
   const [password, setPassword] = useState("");
+  const [submitting, setSubmitting] = useState(false);
+  const [error, setError] = useState<string | null>(null);
 
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
+    setSubmitting(true);
+    setError(null);
     try {
       const res = await fetch(`${API_BASE_URL}/api/v1/auth/signup`, {
         method: "POST",
@@ -25,15 +29,16 @@ export default function SignupPage() {
           full_name: name
         }),
       });
-      const data = await res.json();
+      const data = await res.json().catch(() => ({}));
       if (res.ok) {
-        alert("Account created successfully! Please sign in.");
-        router.push("/login");
-      } else {
-        alert("Signup failed: " + (data.detail || "Unknown error"));
+        router.push("/login?created=1");
+        return;
       }
+      setError(formatApiError(data, "Could not create the account"));
     } catch {
-      alert("Signup failed: Could not connect to backend");
+      setError(`Could not reach the backend at ${API_BASE_URL}`);
+    } finally {
+      setSubmitting(false);
     }
   };
 
@@ -67,6 +72,8 @@ export default function SignupPage() {
           <h1 className="text-3xl font-serif font-semibold text-ivory mb-2">Request Access</h1>
           <p className="text-white/50 text-sm text-center">Join LEXIAI&apos;s premier legal workspace</p>
         </div>
+
+        {error && <p className="mb-4 text-sm text-burgundy text-center">{error}</p>}
 
         <form onSubmit={handleSubmit} className="space-y-5">
           <div className="space-y-2">
@@ -108,7 +115,8 @@ export default function SignupPage() {
                 value={password}
                 onChange={(e) => setPassword(e.target.value)}
                 className="w-full bg-white/5 border border-white/10 rounded-lg py-3 pl-10 pr-4 placeholder-white/30 focus:outline-none focus:ring-1 focus:ring-gold/50 transition-all"
-                placeholder="••••••••"
+                placeholder="At least 8 characters"
+                minLength={8}
                 required
               />
             </div>
@@ -118,9 +126,10 @@ export default function SignupPage() {
             whileHover={{ scale: 1.01 }}
             whileTap={{ scale: 0.99 }}
             type="submit"
-            className="w-full bg-gold text-charcoal font-semibold py-3 rounded-lg mt-6 flex items-center justify-center gap-2 hover:bg-gold/90 transition-all shadow-[0_0_20px_rgba(212,175,55,0.2)]"
+            disabled={submitting}
+            className="w-full bg-gold text-charcoal font-semibold py-3 rounded-lg mt-6 flex items-center justify-center gap-2 hover:bg-gold/90 transition-all shadow-[0_0_20px_rgba(212,175,55,0.2)] disabled:opacity-60"
           >
-            Create Account
+            {submitting ? "Creating account..." : "Create Account"}
             <ArrowRight className="w-4 h-4" />
           </motion.button>
         </form>

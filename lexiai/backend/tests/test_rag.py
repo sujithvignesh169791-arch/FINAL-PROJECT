@@ -247,3 +247,37 @@ def test_all_documents_scope_auto_indexes_and_answers():
         data = res.json()
         assert "45,000" in data["answer"]
         assert any(s["document_id"] == doc_id for s in data["sources"])
+
+
+# 17. Document-scoped chat query recovers cleanly when embedding service times out
+def test_document_scoped_query_survives_embedding_timeout():
+    import uuid
+    from app.ai.nvidia_provider import NvidiaAPIError
+
+    u_email = f"embed_fail_{uuid.uuid4().hex[:6]}@example.com"
+    client.post("/api/v1/auth/signup", json={"email": u_email, "password": "password123", "full_name": "Embed Fail User"})
+    token = client.post("/api/v1/auth/login", data={"username": u_email, "password": "password123"}).json()["access_token"]
+    headers = {"Authorization": f"Bearer {token}"}
+
+    doc_id = upload_test_doc(
+        headers,
+        content="Section 12 Termination: Either party may terminate upon 45 days written notice with full settlement of accrued fees.",
+        filename="service_contract_timeout_test.txt"
+    )
+
+    with patch("app.ai.rag_service.get_ai_provider") as mock_get_provider:
+        mock_provider = mock_get_provider.return_value
+        mock_provider.generate_embeddings.side_effect = NvidiaAPIError("Request timed out.")
+        mock_provider.generate_grounded_answer.return_value = "Either party may terminate upon 45 days written notice."
+
+        res = client.post(
+            "/api/v1/chat/query",
+            headers=headers,
+            json={"question": "What is the termination notice period?", "document_id": doc_id}
+        )
+        assert res.status_code == 200
+        data = res.json()
+        assert "transient timeout" not in data["answer"].lower()
+        assert "45 days" in data["answer"]
+        assert len(data["sources"]) > 0
+        assert data["sources"][0]["document_id"] == doc_id

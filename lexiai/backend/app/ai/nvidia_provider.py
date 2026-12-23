@@ -45,7 +45,7 @@ def get_nvidia_client() -> OpenAI:
     return OpenAI(
         base_url=base_url,
         api_key=api_key,
-        timeout=90.0,
+        timeout=30.0,
         max_retries=0
     )
 
@@ -166,19 +166,53 @@ def _extract_and_validate_json(raw_text: str) -> LegalAnalysisResult:
         except Exception:
             raise NvidiaAPIError(f"Schema validation failed on NVIDIA output: {ve}") from ve
 
-def analyze_legal_text_structured(
-    text: str,
-    model_name: Optional[str] = None
-) -> LegalAnalysisResult:
-    """
-    Executes structured document legal analysis & extraction with Pydantic validation
-    using NVIDIA NIM API.
-    """
-    client = get_nvidia_client()
+_FAST_FALLBACK_MODELS = (
+    "nvidia/nemotron-3.5-lightning-30b-a3b",
+    "nvidia/nemotron-3-nano-omni-30b-a3b-reasoning",
+    "qwen/qwen4-35b-a3b",
+)
+
+
+def _resolve_model_candidates(model_name: Optional[str] = None) -> List[str]:
+    """Resolve primary model (replacing known-slow bolt-e4b) plus responsive fallbacks."""
     active_model = model_name or settings.NVIDIA_MODEL
+    primary = (
+        "nvidia/nemotron-3.5-lightning-30b-a3b"
+        if active_model == "nvidia/nemotron-3.5-bolt-e4b"
+        else active_model
+    )
+    candidates = [primary]
+    for fallback_model in _FAST_FALLBACK_MODELS:
+        if fallback_model not in candidates:
+            candidates.append(fallback_model)
+    return candidates
 
-    logger.info(f"Submitting legal document analysis ({len(text)} chars) to NVIDIA model: {active_model}")
 
+def _chat_completion_kwargs(
+    target_model: str,
+    messages: List[dict],
+    max_tokens: int,
+    temperature: float = 0.1,
+) -> dict:
+    """Build chat completion arguments, disabling slow thinking tokens on lightning models."""
+    kwargs = {
+        "model": target_model,
+        "messages": messages,
+        "temperature": temperature,
+        "max_tokens": max_tokens,
+    }
+    if "lightning" in target_model:
+        kwargs["extra_body"] = {"chat_template_kwargs": {"enable_thinking": False}}
+    return kwargs
+
+
+def _run_structured_analysis(
+    user_prompt: str,
+    max_tokens: int,
+    model_name: Optional[str] = None,
+) -> LegalAnalysisResult:
+    """Execute structured legal JSON extraction with model fallback across responsive NIM models."""
+    client = get_nvidia_client()
     schema_json = json.dumps(LegalAnalysisResult.model_json_schema())
     system_prompt = (
         f"{LEGAL_ANALYSIS_SYSTEM_INSTRUCTION}\n\n"
@@ -187,17 +221,14 @@ def analyze_legal_text_structured(
         f"IMPORTANT: Output valid JSON directly. Do not include excessive internal reasoning.\n"
         f"Do not include any conversational preamble or postscript."
     )
-    user_prompt = LEGAL_ANALYSIS_PROMPT.format(text=text)
+    messages = [
+        {"role": "system", "content": system_prompt},
+        {"role": "user", "content": user_prompt},
+    ]
 
-    def _call():
+    def _call_model(target_model: str) -> LegalAnalysisResult:
         response = client.chat.completions.create(
-            model=active_model,
-            messages=[
-                {"role": "system", "content": system_prompt},
-                {"role": "user", "content": user_prompt}
-            ],
-            temperature=0.1,
-            max_tokens=3072
+            **_chat_completion_kwargs(target_model, messages, max_tokens=max_tokens)
         )
         msg = response.choices[0].message
         content = (msg.content or "").strip()
@@ -208,7 +239,37 @@ def analyze_legal_text_structured(
                 content = reasoning.strip()
         return _extract_and_validate_json(content)
 
-    return _retry_api_call(_call)
+    last_error: Optional[Exception] = None
+    for idx, candidate in enumerate(_resolve_model_candidates(model_name)):
+        try:
+            if idx == 0:
+                return _retry_api_call(lambda m=candidate: _call_model(m))
+            return _call_model(candidate)
+        except Exception as e:
+            last_error = e
+            logger.warning(f"NVIDIA structured analysis failed with model {candidate}: {e}")
+
+    if isinstance(last_error, NvidiaAPIError):
+        raise last_error
+    raise NvidiaAPIError(f"NVIDIA structured analysis failed: {last_error}") from last_error
+
+
+def analyze_legal_text_structured(
+    text: str,
+    model_name: Optional[str] = None
+) -> LegalAnalysisResult:
+    """
+    Executes structured document legal analysis & extraction with Pydantic validation
+    using NVIDIA NIM API.
+    """
+    candidates = _resolve_model_candidates(model_name)
+    logger.info(f"Submitting legal document analysis ({len(text)} chars) to NVIDIA model: {candidates[0]}")
+    return _run_structured_analysis(
+        LEGAL_ANALYSIS_PROMPT.format(text=text),
+        max_tokens=3072,
+        model_name=model_name,
+    )
+
 
 def analyze_chunk_structured(
     chunk_text: str,
@@ -219,45 +280,14 @@ def analyze_chunk_structured(
     """
     Analyzes an individual chunk of a large legal document using NVIDIA NIM API.
     """
-    client = get_nvidia_client()
-    active_model = model_name or settings.NVIDIA_MODEL
-
     logger.info(f"Analyzing document chunk {chunk_index}/{total_chunks} ({len(chunk_text)} chars) via NVIDIA")
-
-    schema_json = json.dumps(LegalAnalysisResult.model_json_schema())
-    system_prompt = (
-        f"{LEGAL_ANALYSIS_SYSTEM_INSTRUCTION}\n\n"
-        f"You must return ONLY valid, raw JSON conforming strictly to this JSON Schema:\n"
-        f"{schema_json}\n"
-        f"IMPORTANT: Output valid JSON directly. Do not include excessive internal reasoning.\n"
-        f"Do not include any conversational preamble or postscript."
-    )
     user_prompt = LEGAL_CHUNK_ANALYSIS_PROMPT.format(
         chunk_index=chunk_index,
         total_chunks=total_chunks,
         chunk_text=chunk_text
     )
+    return _run_structured_analysis(user_prompt, max_tokens=2048, model_name=model_name)
 
-    def _call():
-        response = client.chat.completions.create(
-            model=active_model,
-            messages=[
-                {"role": "system", "content": system_prompt},
-                {"role": "user", "content": user_prompt}
-            ],
-            temperature=0.1,
-            max_tokens=2048
-        )
-        msg = response.choices[0].message
-        content = (msg.content or "").strip()
-        if not content:
-            reasoning = getattr(msg, "reasoning_content", "") or ""
-            if reasoning:
-                logger.info("Content empty; attempting extraction from reasoning_content...")
-                content = reasoning.strip()
-        return _extract_and_validate_json(content)
-
-    return _retry_api_call(_call)
 
 def combine_chunk_analyses_structured(
     chunk_results: List[LegalAnalysisResult],
@@ -267,46 +297,17 @@ def combine_chunk_analyses_structured(
     Consolidates multiple chunk-level analyses into a unified structured legal analysis
     using NVIDIA NIM API.
     """
-    client = get_nvidia_client()
-    active_model = model_name or settings.NVIDIA_MODEL
-
     logger.info(f"Consolidating {len(chunk_results)} chunk analyses via NVIDIA into final analysis.")
-
     chunk_summaries_text = json.dumps(
         [res.model_dump(exclude_unset=True) for res in chunk_results],
         indent=2
     )
-
-    schema_json = json.dumps(LegalAnalysisResult.model_json_schema())
-    system_prompt = (
-        f"{LEGAL_ANALYSIS_SYSTEM_INSTRUCTION}\n\n"
-        f"You must return ONLY valid, raw JSON conforming strictly to this JSON Schema:\n"
-        f"{schema_json}\n"
-        f"IMPORTANT: Output valid JSON directly. Do not include excessive internal reasoning.\n"
-        f"Do not include any conversational preamble or postscript."
+    return _run_structured_analysis(
+        LEGAL_COMBINE_PROMPT.format(chunk_summaries=chunk_summaries_text),
+        max_tokens=3072,
+        model_name=model_name,
     )
-    user_prompt = LEGAL_COMBINE_PROMPT.format(chunk_summaries=chunk_summaries_text)
 
-    def _call():
-        response = client.chat.completions.create(
-            model=active_model,
-            messages=[
-                {"role": "system", "content": system_prompt},
-                {"role": "user", "content": user_prompt}
-            ],
-            temperature=0.1,
-            max_tokens=3072
-        )
-        msg = response.choices[0].message
-        content = (msg.content or "").strip()
-        if not content:
-            reasoning = getattr(msg, "reasoning_content", "") or ""
-            if reasoning:
-                logger.info("Content empty; attempting extraction from reasoning_content...")
-                content = reasoning.strip()
-        return _extract_and_validate_json(content)
-
-    return _retry_api_call(_call)
 
 def generate_grounded_answer(
     question: str,
@@ -319,7 +320,7 @@ def generate_grounded_answer(
     via NVIDIA NIM. Adheres to untrusted data policies and prompt injection protection.
     """
     client = get_nvidia_client()
-    active_model = model_name or settings.NVIDIA_MODEL
+    candidate_models = _resolve_model_candidates(model_name)
 
     logger.info(f"Generating grounded RAG answer via NVIDIA (context size: {len(context)} chars)")
 
@@ -336,12 +337,9 @@ def generate_grounded_answer(
 
     messages.append({"role": "user", "content": prompt})
 
-    def _call():
+    def _call_model(target_model: str):
         response = client.chat.completions.create(
-            model=active_model,
-            messages=messages,
-            temperature=0.1,
-            max_tokens=1536
+            **_chat_completion_kwargs(target_model, messages, max_tokens=1536)
         )
         msg = response.choices[0].message
         if msg:
@@ -358,19 +356,38 @@ def generate_grounded_answer(
                     return clean_reasoning
         return "Based on the available document evidence, there is insufficient information to answer this question."
 
-    try:
-        return _retry_api_call(_call)
-    except Exception as e:
-        logger.warning(
-            f"NVIDIA API grounded generation encountered an issue ({e}). "
-            "Synthesizing grounded response directly from document context."
-        )
-        if context and context.strip() and context.strip() != "[No relevant document excerpts found]":
-            lines = [l.strip() for l in context.split("\n") if l.strip() and not l.startswith("[Source Document:")]
-            # Join up to first 4 informative excerpts
-            excerpts = "\n\n".join(lines[:4])
+    last_error = None
+    for idx, candidate in enumerate(candidate_models):
+        try:
+            if idx == 0:
+                return _retry_api_call(lambda m=candidate: _call_model(m))
+            return _call_model(candidate)
+        except Exception as e:
+            last_error = e
+            logger.warning(f"NVIDIA grounded generation failed with model {candidate}: {e}")
+
+    logger.warning(
+        f"NVIDIA API grounded generation encountered an issue ({last_error}). "
+        "Synthesizing grounded response directly from document context."
+    )
+    if context and context.strip() and context.strip() != "[No relevant document excerpts found]":
+        lines = [
+            l.strip()
+            for l in context.split("\n")
+            if l.strip()
+            and not l.startswith("[Source Document:")
+            and not l.startswith("[Document Excerpt")
+            and not l.startswith("[Legal Corpus Reference")
+        ]
+        # Join up to first 4 informative excerpts
+        excerpts = "\n\n".join(lines[:4])
+        if excerpts:
             return f"Based on the relevant document provisions retrieved:\n\n{excerpts}"
-        return "Based on the available document evidence, no direct provisions were found to answer this question."
+    return "Based on the available document evidence, no direct provisions were found to answer this question."
+
+_embedding_cooldown_until: float = 0.0
+_EMBEDDING_COOLDOWN_SECONDS: float = 120.0
+
 
 def generate_embeddings(
     texts: List[str],
@@ -381,10 +398,15 @@ def generate_embeddings(
     Generates text embeddings using NVIDIA NIM API (default: nvidia/nemotron-3.5-embed-1b).
     Validates output dimensions and returns normalized vectors for vector retrieval.
     """
+    global _embedding_cooldown_until
     if not texts:
         return []
 
     client = get_nvidia_client()
+    is_real_client = type(client).__module__.startswith("openai")
+    if is_real_client and time.monotonic() < _embedding_cooldown_until:
+        raise NvidiaAPIError("NVIDIA embedding service in short cooldown after previous failure.")
+
     active_model = model_name or settings.NVIDIA_EMBEDDING_MODEL
     # Automatically upgrade deprecated EOL nemotron-3-embed-1b to active nemotron-3.5-embed-1b
     if active_model == "nvidia/nemotron-3-embed-1b":
@@ -392,18 +414,32 @@ def generate_embeddings(
 
     logger.info(f"Generating embeddings for {len(texts)} snippets via NVIDIA model: {active_model}")
 
-    def _call():
-        kwargs = {"input": texts, "model": active_model}
-        if any(k in active_model.lower() for k in ("nemotron", "nv-embed", "llama")):
-            kwargs["extra_body"] = {"input_type": input_type, "truncate": "END"}
-        response = client.embeddings.create(**kwargs)
-        embeddings = [item.embedding for item in response.data]
-        if len(embeddings) != len(texts):
-            raise NvidiaAPIError(
-                f"Embedding count mismatch: expected {len(texts)}, received {len(embeddings)}"
-            )
-        return embeddings
+    batch_size = 32
 
-    return _retry_api_call(_call)
+    def _embed_batch(batch: List[str]) -> List[List[float]]:
+        def _call():
+            kwargs = {"input": batch, "model": active_model, "timeout": 6.0}
+            if any(k in active_model.lower() for k in ("nemotron", "nv-embed", "llama")):
+                kwargs["extra_body"] = {"input_type": input_type, "truncate": "END"}
+            response = client.embeddings.create(**kwargs)
+            embeddings = [item.embedding for item in response.data]
+            if len(embeddings) != len(batch):
+                raise NvidiaAPIError(
+                    f"Embedding count mismatch: expected {len(batch)}, received {len(embeddings)}"
+                )
+            return embeddings
+        return _retry_api_call(_call)
+
+    all_embeddings: List[List[float]] = []
+    try:
+        for i in range(0, len(texts), batch_size):
+            all_embeddings.extend(_embed_batch(texts[i:i + batch_size]))
+        if is_real_client:
+            _embedding_cooldown_until = 0.0
+        return all_embeddings
+    except Exception:
+        if is_real_client:
+            _embedding_cooldown_until = time.monotonic() + _EMBEDDING_COOLDOWN_SECONDS
+        raise
 
 

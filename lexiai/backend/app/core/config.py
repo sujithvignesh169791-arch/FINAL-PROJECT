@@ -18,7 +18,7 @@ class Settings(BaseSettings):
     GEMINI_EMBEDDING_MODEL: str = "text-embedding-004"
     NVIDIA_API_KEY: str = ""
     NVIDIA_BASE_URL: str = "https://integrate.api.nvidia.com/v1"
-    NVIDIA_MODEL: str = "nvidia/nemotron-3.5-bolt-e4b"
+    NVIDIA_MODEL: str = "nvidia/nemotron-3.5-lightning-30b-a3b"
     NVIDIA_EMBEDDING_MODEL: str = "nvidia/nemotron-3.5-embed-1b"
     AI_PROVIDER: str = "nvidia"  # "gemini", "nvidia", or "auto"
     CHROMA_PERSIST_DIR: str = str(BACKEND_DIR / "chroma_db")
@@ -36,11 +36,15 @@ class Settings(BaseSettings):
 
 settings = Settings()
 
-# Normalize postgres:// URLs (Render/Neon/Heroku style) for SQLAlchemy 2.x
-if settings.DATABASE_URL.startswith("postgres://"):
-    settings.DATABASE_URL = settings.DATABASE_URL.replace("postgres://", "postgresql://", 1)
+def _normalize_database_url(url: str) -> str:
+    cleaned = (url or "").strip()
+    if cleaned.startswith("postgres://"):
+        cleaned = "postgresql://" + cleaned[len("postgres://"):]
+    if cleaned.startswith("sqlite:///./"):
+        rel_name = cleaned.replace("sqlite:///./", "", 1)
+        cleaned = f"sqlite:///{BACKEND_DIR / rel_name}"
+    if cleaned.startswith("sqlite:///"):
+        cleaned = cleaned.replace("\\", "/")
+    return cleaned
 
-# If DATABASE_URL was provided from .env as a relative sqlite path, resolve it relative to BACKEND_DIR
-if settings.DATABASE_URL.startswith("sqlite:///./"):
-    rel_name = settings.DATABASE_URL.replace("sqlite:///./", "")
-    settings.DATABASE_URL = f"sqlite:///{BACKEND_DIR / rel_name}"
+settings.DATABASE_URL = _normalize_database_url(settings.DATABASE_URL)

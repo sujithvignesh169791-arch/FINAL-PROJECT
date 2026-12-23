@@ -14,10 +14,9 @@ from pypdf import PdfReader
 from dotenv import load_dotenv
 
 from app.routers import auth, documents, chat, cases, risk, comparison
-from app.db.session import engine, SessionLocal
-from app.db.base import Base
-# Import all models to ensure they are registered with Base
-from app.models.user import User
+from app.db.session import engine, SessionLocal, ensure_schema
+# Import all models before ensure_schema() so SQLAlchemy registers their tables
+from app.models.user import User, PasswordResetToken  # noqa: F401
 from app.models.document import Document
 from app.models.analysis import DocumentAnalysis
 from app.models.chat import ChatSession, ChatMessage
@@ -34,14 +33,19 @@ logging.basicConfig(
 )
 logger = logging.getLogger(__name__)
 
-# Create tables for testing/local dev/fresh DBs
-Base.metadata.create_all(bind=engine)
+# Create tables and apply additive columns for local dev and fresh production DBs
+ensure_schema()
 
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     if settings.ENVIRONMENT.lower() == "production" and settings.SECRET_KEY == "supersecretkey12345":
         logger.warning("Default SECRET_KEY detected in production; configure a strong SECRET_KEY env var.")
+    if settings.ENVIRONMENT.lower() == "production" and settings.DATABASE_URL.startswith("sqlite"):
+        logger.error(
+            "Production is using SQLite. Render's filesystem is ephemeral, so accounts and documents "
+            "will disappear on restart. Set DATABASE_URL to a PostgreSQL connection string."
+        )
     db = SessionLocal()
     try:
         seed_public_corpus_from_bundle(db)
@@ -63,7 +67,17 @@ _RATE_BUCKETS: dict[str, deque[float]] = defaultdict(deque)
 async def rate_limit_middleware(request: Request, call_next):
     path = request.url.path
     client_host = request.client.host if request.client else "unknown"
-    is_protected = path in ("/api/v1/chat/query", "/api/v1/auth/login", "/api/v1/auth/signup") or (
+    if settings.ENVIRONMENT.lower() == "production":
+        forwarded = request.headers.get("x-forwarded-for", "")
+        if forwarded:
+            client_host = forwarded.split(",")[0].strip() or client_host
+    is_protected = path in (
+        "/api/v1/chat/query",
+        "/api/v1/auth/login",
+        "/api/v1/auth/signup",
+        "/api/v1/auth/forgot-password",
+        "/api/v1/auth/reset-password",
+    ) or (
         path.startswith("/api/v1/documents/") and path.endswith("/analyze")
     )
     if client_host != "testclient" and is_protected:

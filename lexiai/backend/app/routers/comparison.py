@@ -8,6 +8,7 @@ from app.models.user import User
 from app.models.document import Document
 from app.models.analysis import DocumentAnalysis
 from app.services.auth_service import get_current_user
+from app.services.document_service import process_document
 
 router = APIRouter(prefix="/comparison", tags=["comparison"])
 
@@ -29,6 +30,11 @@ def compare_documents(
 
     if not doc_a or not doc_b:
         raise HTTPException(status_code=404, detail="One or both documents not found or unauthorized.")
+
+    for doc in (doc_a, doc_b):
+        if doc.upload_status != "completed":
+            process_document(db, doc.id)
+            db.refresh(doc)
 
     analysis_a = db.query(DocumentAnalysis).filter(DocumentAnalysis.document_id == doc_a.id).first()
     analysis_b = db.query(DocumentAnalysis).filter(DocumentAnalysis.document_id == doc_b.id).first()

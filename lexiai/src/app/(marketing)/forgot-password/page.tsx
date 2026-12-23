@@ -4,15 +4,37 @@ import { motion } from "framer-motion";
 import { ArrowLeft, Lock, Mail } from "lucide-react";
 import Link from "next/link";
 import { useState } from "react";
+import { API_BASE_URL, formatApiError } from "@/lib/api";
 
 export default function ForgotPasswordPage() {
   const [email, setEmail] = useState("");
   const [submitted, setSubmitted] = useState(false);
+  const [submitting, setSubmitting] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+  const [resetToken, setResetToken] = useState<string | null>(null);
 
-  const handleSubmit = (e: React.FormEvent) => {
+  const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
-    setSubmitted(true);
-    // Implementation placeholder
+    setSubmitting(true);
+    setError(null);
+    try {
+      const res = await fetch(`${API_BASE_URL}/api/v1/auth/forgot-password`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ email }),
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        setError(formatApiError(data, "Could not start a password reset"));
+        return;
+      }
+      setResetToken(typeof data.reset_token === "string" ? data.reset_token : null);
+      setSubmitted(true);
+    } catch {
+      setError(`Could not reach the backend at ${API_BASE_URL}`);
+    } finally {
+      setSubmitting(false);
+    }
   };
 
   return (
@@ -32,11 +54,12 @@ export default function ForgotPasswordPage() {
             <Lock className="w-6 h-6" />
           </div>
           <h1 className="text-3xl font-serif font-semibold text-ivory mb-2">Reset Password</h1>
-          <p className="text-white/50 text-sm text-center">Enter your email to receive recovery instructions</p>
+          <p className="text-white/50 text-sm text-center">Enter your email to prepare a password reset</p>
         </div>
 
         {!submitted ? (
           <form onSubmit={handleSubmit} className="space-y-5">
+            {error && <p className="text-sm text-burgundy text-center">{error}</p>}
             <div className="space-y-2">
               <label className="text-xs font-medium text-white/70 uppercase tracking-wider">Email Address</label>
               <div className="relative">
@@ -56,9 +79,10 @@ export default function ForgotPasswordPage() {
               whileHover={{ scale: 1.01 }}
               whileTap={{ scale: 0.99 }}
               type="submit"
-              className="w-full bg-gold text-charcoal font-semibold py-3 rounded-lg mt-6 flex items-center justify-center gap-2 hover:bg-gold/90 transition-all shadow-[0_0_20px_rgba(212,175,55,0.2)]"
+              disabled={submitting}
+              className="w-full bg-gold text-charcoal font-semibold py-3 rounded-lg mt-6 flex items-center justify-center gap-2 hover:bg-gold/90 transition-all shadow-[0_0_20px_rgba(212,175,55,0.2)] disabled:opacity-60"
             >
-              Send Instructions
+              {submitting ? "Preparing reset..." : "Send Instructions"}
             </motion.button>
           </form>
         ) : (
@@ -67,8 +91,19 @@ export default function ForgotPasswordPage() {
             animate={{ opacity: 1, y: 0 }}
             className="text-center p-4 bg-white/5 border border-white/10 rounded-lg"
           >
-            <p className="text-ivory font-medium mb-1">Check your inbox</p>
-            <p className="text-sm text-white/50">We&apos;ve sent password reset instructions to {email}</p>
+            <p className="text-ivory font-medium mb-1">Reset prepared</p>
+            <p className="text-sm text-white/50">
+              If {email} is registered, a reset was recorded. This server does not send email.
+              Sign in and change the password from Profile, or use a reset link when one is issued for local development.
+            </p>
+            {resetToken && (
+              <Link
+                href={`/reset-password?token=${encodeURIComponent(resetToken)}`}
+                className="inline-block mt-4 text-sm text-gold hover:text-gold/80 font-medium"
+              >
+                Continue to reset password
+              </Link>
+            )}
           </motion.div>
         )}
 

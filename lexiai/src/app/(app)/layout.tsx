@@ -1,4 +1,5 @@
 import AppHeader from "@/components/app/AppHeader";
+import AuthSession from "@/components/app/AuthSession";
 import Sidebar from "@/components/app/Sidebar";
 
 export default function AppLayout({
@@ -8,6 +9,7 @@ export default function AppLayout({
 }>) {
   return (
     <div className="flex h-screen w-full bg-charcoal overflow-hidden text-foreground">
+      <AuthSession />
       <Sidebar />
       <div className="flex-1 flex flex-col h-screen overflow-hidden relative">
         {/* Stitch Background */}

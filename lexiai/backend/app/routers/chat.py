@@ -85,10 +85,44 @@ def query_chat(
     except GeminiConfigurationError as e:
         raise HTTPException(status_code=500, detail=f"Gemini configuration error: {str(e)}")
     except (GeminiAPIError, NvidiaAPIError) as e:
-        logger.warning(f"AI provider transient failure in chat query ({e}). Generating fallback assistant response.")
+        logger.warning(f"AI provider issue in chat query ({e}). Synthesizing grounded SQLite excerpt response.")
+        from app.ai.rag_service import _lexical_fallback_chunks
+        fallback_chunks = _lexical_fallback_chunks(
+            db=db,
+            user_id=current_user.id,
+            query=payload.question.strip(),
+            document_id=payload.document_id,
+            top_k=4,
+        )
+        if fallback_chunks:
+            excerpts = "\n\n".join(
+                f"- **{c['document_name']} (Page {c.get('page_number') or 1})**: {c['excerpt'][:400].strip()}"
+                for c in fallback_chunks[:3]
+            )
+            fallback_answer = (
+                "Based on the most relevant document provisions retrieved directly from your indexed records:\n\n"
+                f"{excerpts}"
+            )
+            fallback_sources = [
+                SourceItem(
+                    document_id=c.get("document_id", ""),
+                    document_name=c.get("document_name", "Document"),
+                    page_number=c.get("page_number"),
+                    chunk_index=c.get("chunk_index"),
+                    excerpt=c.get("excerpt", ""),
+                    score=c.get("score"),
+                )
+                for c in fallback_chunks
+            ]
+        else:
+            fallback_answer = (
+                "No matching provisions were found for that query in your uploaded documents. "
+                "Try uploading a text-searchable document or enabling Public Research Corpus."
+            )
+            fallback_sources = []
         return ChatQueryResponse(
-            answer="The AI inference provider experienced a transient timeout. Your document has been indexed; please try submitting your query again or refer to the Document Analysis tab for the complete extracted summary.",
-            sources=[],
+            answer=fallback_answer,
+            sources=fallback_sources,
             session_id=payload.session_id or ""
         )
     except Exception as e:

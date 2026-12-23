@@ -1,5 +1,6 @@
 import os
 import re
+import time
 import logging
 from typing import List, Dict, Any, Optional, Tuple
 from sqlalchemy.orm import Session
@@ -343,31 +344,40 @@ def compute_hybrid_relevance_score(
     keyword, filename/title, and statutory token matching.
     """
     v_score = vector_score if vector_score is not None else 0.5
-    stopwords = {"the", "and", "for", "with", "that", "this", "what", "when", "where", "which", "are", "was", "were", "from", "about", "does", "have", "has", "into", "under", "explain", "summary", "summarize", "tell"}
+    stopwords = {
+        "the", "and", "for", "with", "that", "this", "what", "when", "where", "which",
+        "are", "was", "were", "from", "about", "does", "have", "has", "into", "under",
+        "explain", "summary", "summarize", "tell", "give", "show", "list", "please",
+        "document", "documents", "contract", "agreement", "file", "page", "section", "clause"
+    }
     tokens = [t.lower() for t in re.findall(r"\b[A-Za-z0-9_-]{3,}\b", query) if t.lower() not in stopwords]
-    if not tokens:
-        return v_score
-
     text_lower = excerpt.lower()
-    matches = sum(1 for t in tokens if t in text_lower)
-    lexical_ratio = matches / len(tokens)
+    if not tokens:
+        # Broad overview question: reward richer substantive paragraphs over tiny headings
+        density_bonus = min(0.25, len(text_lower.strip()) / 2000.0)
+        return round(min(0.95, max(0.05, v_score + density_bonus)), 4)
+
+    unique_tokens = list(dict.fromkeys(tokens))
+    matches = sum(1 for t in unique_tokens if re.search(rf"\b{re.escape(t)}", text_lower))
+    freq_hits = sum(min(3, text_lower.count(t)) for t in unique_tokens)
+    lexical_ratio = (matches / len(unique_tokens)) * 0.75 + min(0.25, freq_hits / (len(unique_tokens) * 4.0))
 
     # Boost if query mentions words from the document filename or case title
     title_boost = 0.0
     if source_name:
         source_lower = source_name.lower()
-        title_hits = sum(1 for t in tokens if t in source_lower)
+        title_hits = sum(1 for t in unique_tokens if t in source_lower)
         if title_hits > 0:
             title_boost = min(0.18, 0.08 * title_hits)
 
     # Statutory section boost (e.g. "Section 14", "Section 138")
-    sec_matches = re.findall(r"\b(?:section|sec\.|s\.)\s*(\d+[A-Za-z]?)\b", query, re.I)
+    sec_matches = re.findall(r"\b(?:section|sec\.|s\.|article|art\.)\s*(\d+[A-Za-z]?)\b", query, re.I)
     statute_boost = 0.0
     for s in sec_matches:
-        if s.lower() in text_lower:
+        if re.search(rf"\b{re.escape(s.lower())}\b", text_lower):
             statute_boost += 0.15
 
-    combined = (0.7 * v_score) + (0.3 * lexical_ratio) + statute_boost + title_boost
+    combined = (0.55 * v_score) + (0.45 * lexical_ratio) + statute_boost + title_boost
     return round(min(0.99, max(0.01, combined)), 4)
 
 def retrieve_relevant_chunks(
@@ -705,6 +715,7 @@ def _ensure_user_documents_indexed(db: Session, user_id: str, max_docs: int = 20
     """
     Ensures completed user documents that have extracted text are indexed in the
     active vector collection when querying across all uploaded documents.
+    Skips gracefully if embedding service fails or document exceeds sync size cap.
     """
     docs = (
         db.query(Document)
@@ -719,7 +730,12 @@ def _ensure_user_documents_indexed(db: Session, user_id: str, max_docs: int = 20
                 analysis = db.query(DocumentAnalysis).filter(
                     DocumentAnalysis.document_id == d.id
                 ).first()
-                if analysis and analysis.extracted_text and not analysis.extracted_text.strip().startswith("[Notice: This is a scanned"):
+                if (
+                    analysis
+                    and analysis.extracted_text
+                    and not analysis.extracted_text.strip().startswith("[Notice: This is a scanned")
+                    and len(analysis.extracted_text) <= 120000
+                ):
                     index_document_chunks(
                         document_id=d.id,
                         user_id=user_id,
@@ -803,16 +819,19 @@ def answer_legal_query(
             DocumentAnalysis.document_id == document_id
         ).first()
 
-        # Ensure document is indexed into active vector store
+        # Ensure document is indexed into active vector store without failing chat on embedding timeout
         if not has_indexed_chunks(document_id):
-            if target_analysis and target_analysis.extracted_text:
-                index_document_chunks(
-                    document_id=document_id,
-                    user_id=user_id,
-                    filename=target_doc.filename,
-                    pages=target_analysis.page_text,
-                    full_text=target_analysis.extracted_text
-                )
+            if target_analysis and target_analysis.extracted_text and len(target_analysis.extracted_text) <= 120000:
+                try:
+                    index_document_chunks(
+                        document_id=document_id,
+                        user_id=user_id,
+                        filename=target_doc.filename,
+                        pages=target_analysis.page_text,
+                        full_text=target_analysis.extracted_text
+                    )
+                except Exception as e:
+                    logger.warning(f"Auto-index failed for doc {document_id} ({e}); continuing with retrieval fallback.")
     else:
         # Ensure all completed documents for this user are indexed in the active collection
         _ensure_user_documents_indexed(db, user_id)
@@ -860,25 +879,27 @@ def answer_legal_query(
             )
 
         # If document_id was requested but no chunks were found in active collection (e.g. model/dim switch),
-        # index into active collection and re-query
+        # index into active collection and re-query (with lexical fallback if embedding is unavailable)
         if document_id and not user_chunks and target_doc:
             if target_analysis and target_analysis.extracted_text:
-                try:
-                    index_document_chunks(
-                        document_id=document_id,
-                        user_id=user_id,
-                        filename=target_doc.filename,
-                        pages=target_analysis.page_text,
-                        full_text=target_analysis.extracted_text,
-                        force=True
-                    )
-                    user_chunks = retrieve_relevant_chunks(
-                        user_id=user_id,
-                        query=question,
-                        document_id=document_id
-                    )
-                except Exception as e:
-                    logger.warning(f"Re-index/retrieve failed for doc {document_id} ({e}); falling back to lexical chunks.")
+                if len(target_analysis.extracted_text) <= 120000:
+                    try:
+                        index_document_chunks(
+                            document_id=document_id,
+                            user_id=user_id,
+                            filename=target_doc.filename,
+                            pages=target_analysis.page_text,
+                            full_text=target_analysis.extracted_text,
+                            force=True
+                        )
+                        user_chunks = retrieve_relevant_chunks(
+                            user_id=user_id,
+                            query=question,
+                            document_id=document_id
+                        )
+                    except Exception as e:
+                        logger.warning(f"Re-index/retrieve failed for doc {document_id} ({e}); falling back to lexical chunks.")
+                if not user_chunks:
                     user_chunks = _lexical_fallback_chunks(
                         db=db,
                         user_id=user_id,
@@ -899,17 +920,34 @@ def answer_legal_query(
         all_sources = []
         context_parts = []
 
-        # Include verified SQLite summary when querying a specific document to help broad questions
-        if target_doc and target_analysis and (target_analysis.summary or "").strip() and user_chunks:
-            context_parts.append(
-                f"[Source Document Summary: {target_doc.filename}]\n{target_analysis.summary.strip()}"
-            )
+        # Include verified SQLite structured analysis when querying a specific document
+        if target_doc and target_analysis and user_chunks:
+            summary_bits = []
+            if (target_analysis.summary or "").strip():
+                summary_bits.append(f"Summary: {target_analysis.summary.strip()}")
+            entities = target_analysis.extracted_entities if isinstance(target_analysis.extracted_entities, dict) else {}
+            if entities.get("parties"):
+                summary_bits.append(f"Parties: {', '.join(map(str, entities['parties'][:8]))}")
+            if entities.get("dates"):
+                summary_bits.append(f"Key Dates: {', '.join(map(str, entities['dates'][:8]))}")
+            if entities.get("payment_terms"):
+                summary_bits.append(f"Payment Terms: {'; '.join(map(str, entities['payment_terms'][:5]))}")
+            if summary_bits:
+                context_parts.append(
+                    f"[Source Document Summary: {target_doc.filename}]\n" + "\n".join(summary_bits)
+                )
 
+        # Keep prompt context compact and high-signal so inference remains fast
+        total_chars = 0
         for c in user_chunks:
+            excerpt = c["excerpt"]
+            if total_chars + len(excerpt) > 8500 and context_parts:
+                break
             context_parts.append(
-                f"[Source Document: {c['document_name']}, Page: {c['page_number']}]\n{c['excerpt']}"
+                f"[Source Document: {c['document_name']}, Page: {c['page_number']}]\n{excerpt}"
             )
             all_sources.append(c)
+            total_chars += len(excerpt)
 
         for p in public_chunks:
             cite_str = f" | Citation: {p['citation']}" if p.get("citation") else ""
