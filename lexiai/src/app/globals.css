@@ -92,3 +92,34 @@ html.lenis, html.lenis body {
     scale: 1 !important;
   }
 }
+
+/* Workspace preferences stay separate from the marketing and login pages. */
+.workspace {
+  color-scheme: dark;
+}
+.workspace[data-theme="light"] {
+  color-scheme: light;
+  --color-charcoal: #fdfbf7;
+  --color-navy: #ede8de;
+  --color-white: #131925;
+  --color-ivory: #161c2a;
+  --color-foreground: #161c2a;
+  --color-gold: #805b09;
+  --color-green-400: #12623d;
+  --color-red-400: #a52b32;
+  --color-blue-400: #21529d;
+  --color-cyan-400: #116579;
+}
+.workspace[data-theme="light"] :is(.glass, .glass-dark) {
+  background-color: rgb(255 255 255 / 85%);
+  border-color: #ded9ce;
+}
+.workspace[data-contrast="true"] [class*="text-white/"] {
+  color: var(--color-ivory);
+}
+.workspace[data-compact="true"] :is(td, th, li, aside a) {
+  padding-block: 0.375rem;
+}
+.workspace[data-compact="true"] main :is(.space-y-4, .space-y-6, .space-y-8) {
+  & > :not(:last-child) { margin-block-end: 0.625rem; }
+}

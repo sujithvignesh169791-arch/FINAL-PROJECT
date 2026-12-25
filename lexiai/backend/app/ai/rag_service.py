@@ -8,6 +8,7 @@ import chromadb
 from chromadb.config import Settings as ChromaSettings
 
 from app.core.config import settings
+from app.ai.corpus_guidance import guidance
 from app.models.document import Document
 from app.models.analysis import DocumentAnalysis
 from app.models.chat import ChatSession, ChatMessage
@@ -950,6 +951,9 @@ def answer_legal_query(
             total_chars += len(excerpt)
 
         for p in public_chunks:
+            hint = guidance(db, p)
+            if hint:
+                context_parts.append(hint)
             cite_str = f" | Citation: {p['citation']}" if p.get("citation") else ""
             context_parts.append(
                 f"[Public Precedent: {p['title']} | Court: {p['court']} ({p['year']}){cite_str} | File: {p['filename']}]\n{p['excerpt']}"

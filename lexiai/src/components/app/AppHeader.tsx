@@ -1,7 +1,7 @@
 "use client";
 
-import { Bell, Menu, Search } from "lucide-react";
-import { motion } from "framer-motion";
+import { Menu, Search } from "lucide-react";
+import Notifications from "./Notifications";
 
 export default function AppHeader() {
   return (
@@ -22,15 +22,7 @@ export default function AppHeader() {
       </div>
 
       <div className="flex items-center gap-4">
-        <motion.button 
-          whileHover={{ scale: 1.05 }}
-          whileTap={{ scale: 0.95 }}
-          className="relative p-2 text-white/60 hover:text-ivory transition-colors rounded-full hover:bg-white/5"
-        >
-          <Bell className="w-5 h-5" />
-          <span className="absolute top-2 right-2 w-2 h-2 bg-burgundy rounded-full border border-charcoal"></span>
-        </motion.button>
-        
+        <Notifications />
         <button className="bg-gold/10 text-gold border border-gold/20 px-4 py-1.5 rounded-full text-sm font-medium hover:bg-gold hover:text-charcoal transition-all">
           Upgrade Plan
         </button>
